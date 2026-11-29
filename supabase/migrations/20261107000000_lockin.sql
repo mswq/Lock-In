@@ -83,18 +83,41 @@ language sql stable security definer set search_path = public as $$
     where a.user_id = auth.uid() and b.user_id = other);
 $$;
 
+-- Wrong invite codes, so guessing can be limited. Nobody can read or write this table directly.
+create table public.join_attempts (
+  user_id uuid not null references auth.users on delete cascade,
+  at timestamptz not null default now()
+);
+create index on public.join_attempts (user_id, at);
+
+-- LOCK- plus 8 characters (about a trillion combinations), from secure random bytes.
+-- Bytes 6-8 of a v4 uuid are partly fixed, so they are skipped. 32 letters divide 256 evenly.
 create or replace function public.new_invite_code() returns text
-language plpgsql volatile as $$
+language plpgsql volatile set search_path = public as $$
 declare
   alphabet text := 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  b bytea;
   c text;
 begin
   loop
-    c := 'LOCK-' || (select string_agg(substr(alphabet, 1 + floor(random() * 32)::int, 1), '') from generate_series(1, 3));
+    b := uuid_send(gen_random_uuid());
+    c := 'LOCK-' || (select string_agg(substr(alphabet, 1 + (get_byte(b, i) & 31), 1), '')
+                     from unnest(array[0, 1, 2, 3, 4, 5, 9, 10]) as i);
     exit when not exists (select 1 from groups where code = c);
   end loop;
   return c;
 end $$;
+
+-- A habit can be deleted by the person who made the group, or by any member
+-- as long as nobody else has posted to it. Deleting a habit deletes its posts.
+create or replace function public.can_delete_habit(h uuid) returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (
+    select 1 from habits x join groups g on g.id = x.group_id
+    where x.id = h and is_member(g.id)
+      and (g.created_by = auth.uid()
+           or not exists (select 1 from logs l where l.habit_id = h and l.user_id <> auth.uid())));
+$$;
 
 -- Create a group with its starter habits and make the caller a member, in one step.
 create or replace function public.create_group(p_id uuid, p_name text, p_habits jsonb default '[]')
@@ -115,17 +138,39 @@ begin
   return g;
 end $$;
 
--- Join a group by invite code. Returns the group (or raises if the code is wrong).
+-- Join a group by invite code. Returns the group, or null if the code is wrong.
+-- A wrong code returns instead of raising: raising would roll back the recorded attempt.
 create or replace function public.join_group(p_code text)
 returns public.groups
 language plpgsql security definer set search_path = public as $$
 declare g groups;
 begin
   if auth.uid() is null then raise exception 'not signed in'; end if;
+  perform pg_advisory_xact_lock(hashtextextended(auth.uid()::text, 0)); -- one attempt at a time per person
+  if (select count(*) from join_attempts where user_id = auth.uid() and at > now() - interval '1 hour') >= 10 then
+    raise exception 'too many attempts';
+  end if;
   select * into g from groups where code = upper(trim(p_code));
-  if not found then raise exception 'invalid code' using errcode = 'P0002'; end if;
+  if not found then
+    delete from join_attempts where user_id = auth.uid() and at < now() - interval '1 hour';
+    insert into join_attempts (user_id) values (auth.uid());
+    return null;
+  end if;
   insert into group_members (group_id, user_id) values (g.id, auth.uid()) on conflict do nothing;
   return g;
+end $$;
+
+-- Replace a group's invite code so the old one stops working. Group creator only.
+create or replace function public.reset_invite_code(p_group uuid)
+returns text
+language plpgsql security definer set search_path = public as $$
+declare c text;
+begin
+  update groups set code = new_invite_code()
+    where id = p_group and created_by = auth.uid() and is_member(id)
+    returning code into c;
+  if c is null then raise exception 'not allowed'; end if;
+  return c;
 end $$;
 
 -- Every new sign-up gets an empty profile row.
@@ -146,42 +191,60 @@ alter table public.habits enable row level security;
 alter table public.logs enable row level security;
 alter table public.props enable row level security;
 alter table public.comments enable row level security;
+alter table public.join_attempts enable row level security;
 
-create policy "see people you share a group with" on public.profiles for select using (shares_group(id));
-create policy "edit own profile" on public.profiles for update using (id = auth.uid());
-create policy "create own profile" on public.profiles for insert with check (id = auth.uid());
+create policy "see people you share a group with" on public.profiles for select to authenticated using (shares_group(id));
+create policy "edit own profile" on public.profiles for update to authenticated using (id = auth.uid());
+create policy "create own profile" on public.profiles for insert to authenticated with check (id = auth.uid());
 
-create policy "members see group" on public.groups for select using (is_member(id));
-create policy "members rename group" on public.groups for update using (is_member(id));
+create policy "members see group" on public.groups for select to authenticated using (is_member(id));
+create policy "members rename group" on public.groups for update to authenticated using (is_member(id));
 
-create policy "members see members" on public.group_members for select using (is_member(group_id));
-create policy "leave a group" on public.group_members for delete using (user_id = auth.uid());
+create policy "members see members" on public.group_members for select to authenticated using (is_member(group_id));
+create policy "leave a group" on public.group_members for delete to authenticated using (user_id = auth.uid());
 
-create policy "members see habits" on public.habits for select using (is_member(group_id));
-create policy "members add habits" on public.habits for insert with check (is_member(group_id));
-create policy "members edit habits" on public.habits for update using (is_member(group_id));
-create policy "members delete habits" on public.habits for delete using (is_member(group_id));
+create policy "members see habits" on public.habits for select to authenticated using (is_member(group_id));
+create policy "members add habits" on public.habits for insert to authenticated with check (is_member(group_id));
+create policy "members edit habits" on public.habits for update to authenticated using (is_member(group_id));
+create policy "members delete habits" on public.habits for delete to authenticated using (can_delete_habit(id));
 
-create policy "members see posts" on public.logs for select using (is_member(group_id));
-create policy "post to your groups" on public.logs for insert
+create policy "members see posts" on public.logs for select to authenticated using (is_member(group_id));
+create policy "post to your groups" on public.logs for insert to authenticated
   with check (user_id = auth.uid() and is_member(group_id)
               and exists (select 1 from habits h where h.id = habit_id and h.group_id = logs.group_id));
-create policy "delete own posts" on public.logs for delete using (user_id = auth.uid());
+create policy "delete own posts" on public.logs for delete to authenticated using (user_id = auth.uid());
 
-create policy "members see props" on public.props for select using (is_member(group_id));
-create policy "give props" on public.props for insert
+create policy "members see props" on public.props for select to authenticated using (is_member(group_id));
+create policy "give props" on public.props for insert to authenticated
   with check (user_id = auth.uid() and is_member(group_id)
               and exists (select 1 from logs l where l.id = log_id and l.group_id = props.group_id));
-create policy "take back props" on public.props for delete using (user_id = auth.uid());
+create policy "take back props" on public.props for delete to authenticated using (user_id = auth.uid());
 
-create policy "members see comments" on public.comments for select using (is_member(group_id));
-create policy "comment in your groups" on public.comments for insert
+create policy "members see comments" on public.comments for select to authenticated using (is_member(group_id));
+create policy "comment in your groups" on public.comments for insert to authenticated
   with check (user_id = auth.uid() and is_member(group_id)
               and exists (select 1 from logs l where l.id = log_id and l.group_id = comments.group_id));
-create policy "delete own comments" on public.comments for delete using (user_id = auth.uid());
+create policy "delete own comments" on public.comments for delete to authenticated using (user_id = auth.uid());
 
-grant execute on function public.create_group(uuid, text, jsonb) to authenticated;
-grant execute on function public.join_group(text) to authenticated;
+-- ------------------------------------------------------------------ permissions
+-- Signed-in people get only what the app uses; the rules above narrow it to their own groups.
+-- Updates are limited to listed columns, so nobody can make themselves a group's creator,
+-- pick its invite code, or move a habit (and everyone's posts) to another group.
+revoke all on public.profiles, public.groups, public.group_members, public.habits, public.logs,
+  public.props, public.comments, public.join_attempts from anon, authenticated;
+grant select, insert, update on public.profiles to authenticated;
+grant select on public.groups to authenticated;
+grant update (name) on public.groups to authenticated;
+grant select, delete on public.group_members to authenticated;
+grant select, insert, delete on public.habits to authenticated;
+grant update (name, type, track, unit, goal, ask_photo, leaderboard) on public.habits to authenticated;
+grant select, insert, delete on public.logs, public.props, public.comments to authenticated;
+
+revoke execute on function public.is_member(uuid), public.shares_group(uuid), public.can_delete_habit(uuid),
+  public.new_invite_code(), public.create_group(uuid, text, jsonb), public.join_group(text),
+  public.reset_invite_code(uuid), public.handle_new_user() from public, anon, authenticated;
+grant execute on function public.is_member(uuid), public.shares_group(uuid), public.can_delete_habit(uuid),
+  public.create_group(uuid, text, jsonb), public.join_group(text), public.reset_invite_code(uuid) to authenticated;
 
 -- ------------------------------------------------------------------ live updates
 alter publication supabase_realtime add table public.logs, public.props, public.comments, public.habits, public.group_members, public.groups;
@@ -192,9 +255,9 @@ insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_typ
 values ('photos', 'photos', false, 3145728, array['image/jpeg', 'image/png', 'image/webp'])
 on conflict (id) do nothing;
 
-create policy "members read group photos" on storage.objects for select
+create policy "members read group photos" on storage.objects for select to authenticated
   using (bucket_id = 'photos' and public.is_member(((storage.foldername(name))[1])::uuid));
-create policy "members upload group photos" on storage.objects for insert
+create policy "members upload group photos" on storage.objects for insert to authenticated
   with check (bucket_id = 'photos' and owner = auth.uid() and public.is_member(((storage.foldername(name))[1])::uuid));
-create policy "delete own photos" on storage.objects for delete
+create policy "delete own photos" on storage.objects for delete to authenticated
   using (bucket_id = 'photos' and owner = auth.uid());
