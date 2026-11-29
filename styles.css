@@ -179,7 +179,7 @@ textarea.field { resize: none; }
 .toggle.on .check svg { display: block; }
 .btn-primary { width: 100%; background: var(--ink); color: #fff; border-radius: 14px; min-height: 54px; font-weight: 500; font-size: 16px; }
 .btn-primary:disabled, .btn-small:disabled { opacity: .4; cursor: not-allowed; }
-.btn-secondary { width: 100%; min-height: 50px; border-radius: 14px; background: var(--sunk); font-weight: 500; margin-top: 12px; display: flex; align-items: center; justify-content: center; gap: 8px; }
+.btn-secondary { width: 100%; padding: 8px 16px; overflow-wrap: anywhere; min-height: 50px; border-radius: 14px; background: var(--sunk); font-weight: 500; margin-top: 12px; display: flex; align-items: center; justify-content: center; gap: 8px; }
 .btn-secondary svg { width: 17px; height: 17px; }
 .btn-danger, .btn-danger span:first-child { color: var(--bad-ink); }
 .btn-small { background: var(--ink); color: #fff; padding: 0 16px; min-height: 44px; border-radius: 12px; font-weight: 500; white-space: nowrap; }
@@ -293,6 +293,7 @@ form.stage-form:valid .shackle, .stage-form.busy .shackle { transform: none; }
 
 /* ---------- Group ---------- */
 .group-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 6px 0 22px; }
+.group-title h1.big { min-width: 0; overflow-wrap: anywhere; line-height: 1.05; }
 .invite { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; }
 .reset-code { min-height: 44px; }
 .invite .code { font-family: var(--mono); font-size: clamp(19px, 6.2vw, 25px); font-weight: 500; letter-spacing: .04em; line-height: 1.3; }

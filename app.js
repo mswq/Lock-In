@@ -627,7 +627,7 @@ function renderGroup() {
   return `
     <header class="top">${groupSwitcher()}</header>
     ${WAVE}
-    <div class="group-title"><h1 class="big">Group</h1><button class="icon-btn" data-action="rename-group" aria-label="Rename group">${ICON.pencil}</button></div>
+    <div class="group-title"><h1 class="big">${esc(g.name)}</h1><button class="icon-btn" data-action="rename-group" aria-label="Rename group">${ICON.pencil}</button></div>
     <div class="invite"><div><span class="sub">Invite code</span><div class="code">${esc(g.code)}</div></div>
       <button class="btn-small" data-action="share">Share</button></div>
     ${SYNC && g.createdBy === S.meId ? '<button class="link reset-code" data-action="reset-code">Get a new code</button>' : ''}
