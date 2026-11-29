@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 
-const BLUE = [45, 63, 224], INK = [20, 24, 26], WHITE = [255, 255, 255];
+const TEAL = [8, 112, 124], INK = [12, 42, 51], ICE = [230, 239, 242];
 
 function crc32(buf) {
   let c, crc = 0xffffffff;
@@ -33,10 +33,10 @@ function stampColor(x, y) {
   // undo the tilt and lift to test against the upright stamp
   const px = (x - 90) * COS + (y - 90) * SIN + 78, py = (y - 90) * COS - (x - 90) * SIN + 103;
   if (inStamp(px, py)) return INK;
-  return ((x - 74) / 43) ** 2 + ((y - 133) / 17) ** 2 <= 1 ? BLUE : WHITE;
+  return ((x - 74) / 43) ** 2 + ((y - 133) / 17) ** 2 <= 1 ? TEAL : ICE;
 }
 
-// The stamp on white, with 4x4 supersampling.
+// The stamp on ice, with 4x4 supersampling.
 function makeIcon(size, { full, scale }) {
   const raw = Buffer.alloc((size * 4 + 1) * size);
   const c = size / 2, u = 180 / (size * scale);
@@ -75,8 +75,8 @@ function makeIcon(size, { full, scale }) {
 const out = path.join(__dirname, '..', 'icons');
 fs.mkdirSync(out, { recursive: true });
 const icon = (size, full, scale = 1) => makeIcon(size, { full, scale });
-fs.writeFileSync(path.join(out, 'stamp-192.png'), icon(192, false));
-fs.writeFileSync(path.join(out, 'stamp-512.png'), icon(512, false));
-fs.writeFileSync(path.join(out, 'stamp-maskable-512.png'), icon(512, true, 0.85));
-fs.writeFileSync(path.join(out, 'stamp-180.png'), icon(180, true));
+fs.writeFileSync(path.join(out, 'stamp-ice-192.png'), icon(192, false));
+fs.writeFileSync(path.join(out, 'stamp-ice-512.png'), icon(512, false));
+fs.writeFileSync(path.join(out, 'stamp-ice-maskable-512.png'), icon(512, true, 0.85));
+fs.writeFileSync(path.join(out, 'stamp-ice-180.png'), icon(180, true));
 console.log('icons written to', out);

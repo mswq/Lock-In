@@ -1,5 +1,5 @@
 // Service worker: makes the app work offline and installable.
-const VERSION = 'lockin-v10';
+const VERSION = 'lockin-v11';
 const SHELL = [
   './',
   './index.html',
@@ -7,10 +7,10 @@ const SHELL = [
   './app.js',
   './config.js',
   './manifest.webmanifest',
-  './icons/stamp-192.png',
-  './icons/stamp-512.png',
-  './icons/stamp-maskable-512.png',
-  './icons/stamp-180.png',
+  './icons/stamp-ice-192.png',
+  './icons/stamp-ice-512.png',
+  './icons/stamp-ice-maskable-512.png',
+  './icons/stamp-ice-180.png',
 ];
 
 self.addEventListener('install', (e) => {

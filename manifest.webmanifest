@@ -7,11 +7,11 @@
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#f3f4f4",
-  "theme_color": "#f3f4f4",
+  "background_color": "#e6eff2",
+  "theme_color": "#e6eff2",
   "icons": [
-    { "src": "icons/stamp-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
-    { "src": "icons/stamp-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
-    { "src": "icons/stamp-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+    { "src": "icons/stamp-ice-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/stamp-ice-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/stamp-ice-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ]
 }

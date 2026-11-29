@@ -392,7 +392,7 @@ function renderMain() {
 }
 
 function renderSplash(error) {
-  return `<div class="stage"><div class="stage-form ${error ? '' : 'busy'}">${lockMark()}
+  return `<div class="stage">${WAVE}<div class="stage-form ${error ? '' : 'busy'}">${lockMark()}
     <h1 class="stage-title">${error ? esc(error) : 'One second.'}</h1>
     ${error ? '<button class="btn-primary" data-action="retry">Try again</button>' : '<p class="stage-hint">Getting your groups.</p>'}
   </div></div>`;
@@ -401,7 +401,7 @@ function renderSplash(error) {
 function renderSignIn() {
   const a = ui.auth;
   const email = a.step === 'email';
-  return `<div class="stage">
+  return `<div class="stage">${WAVE}
     <form class="stage-form ${a.busy ? 'busy' : ''}" id="${email ? 'email-form' : 'code-form'}">
       ${lockMark()}
       <h1 class="stage-title">${email ? 'Lock in with your friends.' : 'Check your email.'}</h1>
@@ -420,7 +420,7 @@ function renderSignIn() {
 }
 
 function renderNameStep() {
-  return `<div class="stage">
+  return `<div class="stage">${WAVE}
     <form class="stage-form ${ui.setup.busy ? 'busy' : ''}" id="name-form">
       ${lockMark()}
       <h1 class="stage-title">What should friends call you?</h1>
@@ -434,7 +434,7 @@ function renderNameStep() {
 
 function renderFirstGroup() {
   const s = ui.setup;
-  return `<div class="stage">
+  return `<div class="stage">${WAVE}
     <form class="stage-form ${s.busy ? 'busy' : ''}" id="first-join-form">
       ${lockMark()}
       <h1 class="stage-title">Join your crew.</h1>
@@ -464,7 +464,7 @@ function renderNav() {
 }
 
 function renderOnboarding() {
-  return `<div class="stage">
+  return `<div class="stage">${WAVE}
     <form class="stage-form" id="onboard-form">
       ${lockMark()}
       <h1 class="stage-title">Lock in with your friends.</h1>
@@ -519,9 +519,10 @@ function renderPost(l) {
   const mine = l.memberId === S.meId;
   const open = ui.openComments.has(l.id);
   const nc = l.comments.length;
-  return `<article class="post ${h.type}">
+  return `<article class="post ${inkOf(h).k}">
+    ${rosette(h, 'mark')}
     <div class="post-head">
-      ${avatar(l.memberId, 'sm')}<b>${esc(memberName(l.memberId))}</b><span class="habit ${h.type}">${esc(h.name)}</span>
+      ${avatar(l.memberId, 'sm')}<b>${esc(memberName(l.memberId))}</b><span class="habit">${esc(h.name)}</span>
       <time>${timeAgo(l.ts)}</time>
     </div>
     ${l.photo ? `<div class="photo"><img data-photo="${esc(l.photo)}" alt="Photo for ${esc(h.name)}"></div>` : ''}
@@ -560,18 +561,19 @@ function renderStats() {
     const set = new Set(cur.filter((l) => l.habitId === h.id).map((l) => dayKey(l.ts)));
     const cells = days.map((d) => {
       const cls = ['cell'];
-      if (set.has(dayKey(d))) cls.push(h.type);
+      const hit = set.has(dayKey(d));
+      if (hit) cls.push('hit');
       if (d > now) cls.push('future');
       if (dayKey(d) === todayKey) cls.push('today');
-      return `<div class="${cls.join(' ')}" title="${esc(h.name)} · ${fmtDate(d)}"></div>`;
+      return `<div class="${cls.join(' ')}" title="${esc(h.name)} · ${fmtDate(d)}">${hit ? rosette(h) : ''}</div>`;
     }).join('');
     return `<div class="name">${esc(h.name)}</div>${cells}`;
   }).join('');
 
   const streaks = g.habits.map((h) => {
-    if (h.type === 'good') { const n = goodStreak(g.id, S.meId, h.id); return n ? { n, label: h.name, type: 'good' } : null; }
+    if (h.type === 'good') { const n = goodStreak(g.id, S.meId, h.id); return n ? { n, label: h.name, k: inkOf(h).k } : null; }
     const n = cleanStreak(g.id, S.meId, h.id);
-    return n ? { n, label: /^ate /i.test(h.name) ? `No ${h.name.toLowerCase().replace(/^ate /, 'eating ')}` : `Clean from ${h.name.toLowerCase()}`, type: 'bad' } : null;
+    return n ? { n, label: /^ate /i.test(h.name) ? `No ${h.name.toLowerCase().replace(/^ate /, 'eating ')}` : `Clean from ${h.name.toLowerCase()}`, k: inkOf(h).k } : null;
   }).filter(Boolean).sort((a, b) => b.n - a.n);
 
   const lbHabits = g.habits.filter((h) => h.leaderboard);
@@ -586,12 +588,13 @@ function renderStats() {
         ${lbHabits.length > 1 ? '<button class="btn-small light" data-action="lb-next">Change habit</button>' : ''}</div>
       ${h.type === 'bad' ? '<div class="sub">Fewer is better</div>' : ''}
       ${rows.map((r) => `<div class="lb ${r.id === S.meId ? 'me' : ''}"><span class="nm">${esc(memberName(r.id))}</span>
-        <div class="bar ${h.type}"><i style="width:${(r.n / max) * 100}%"></i></div><span class="val">${r.n}</span></div>`).join('')}
+        <div class="bar ${inkOf(h).k}"><i style="width:${(r.n / max) * 100}%"></i></div><span class="val">${r.n}</span></div>`).join('')}
     </div>`;
   }
 
   return `
     <header class="top">${groupSwitcher()}</header>
+    ${WAVE}
     <h1 class="big">${ui.weekOffset === 0 ? 'This week' : ui.weekOffset === -1 ? 'Last week' : 'Your week'}</h1>
     <div class="week-nav">
       <button data-action="week" data-d="-1" aria-label="Previous week">${ICON.left}</button>
@@ -599,14 +602,14 @@ function renderStats() {
       <button data-action="week" data-d="1" aria-label="Next week" ${ui.weekOffset >= 0 ? 'disabled' : ''}>${ICON.right}</button>
     </div>
     <div class="totals">
-      <div><b>${wins}</b><span>${wins === 1 ? 'win' : 'wins'}</span><small>${sign(dw)} vs last week</small></div>
-      <div><b>${slips}</b><span>${slips === 1 ? 'slip' : 'slips'}</span><small>${sign(ds)} vs last week</small></div>
+      <div class="k0"><b>${wins}</b><span>${wins === 1 ? 'win' : 'wins'}</span><small>${sign(dw)} vs last week</small></div>
+      <div class="kb"><b>${slips}</b><span>${slips === 1 ? 'slip' : 'slips'}</span><small>${sign(ds)} vs last week</small></div>
     </div>
     <div class="block">
       <div class="hgrid"><h3>Habits</h3>${'MTWTFSS'.split('').map((d) => `<div class="dow">${d}</div>`).join('')}${grid}</div>
     </div>
     ${ui.weekOffset === 0 ? `<div class="block"><h3>Streaks</h3>${streaks.length
-      ? `<div class="streaks">${streaks.slice(0, 4).map((s) => `<div class="streak ${s.type}"><b>${plural(s.n, 'day')}</b><small>${esc(s.label)}</small></div>`).join('')}</div>`
+      ? `<div class="streaks">${streaks.slice(0, 4).map((s) => `<div class="streak ${s.k}"><b>${plural(s.n, 'day')}</b><small>${esc(s.label)}</small></div>`).join('')}</div>`
       : '<div class="sub">Log a habit two days in a row to start a streak.</div>'}</div>` : ''}
     ${lb}
   `;
@@ -623,6 +626,7 @@ function renderGroup() {
   const canLeave = SYNC || S.groups.length > 1;
   return `
     <header class="top">${groupSwitcher()}</header>
+    ${WAVE}
     <div class="group-title"><h1 class="big">Group</h1><button class="icon-btn" data-action="rename-group" aria-label="Rename group">${ICON.pencil}</button></div>
     <div class="invite"><div><span class="sub">Invite code</span><div class="code">${esc(g.code)}</div></div>
       <button class="btn-small" data-action="share">Share</button></div>
@@ -634,7 +638,7 @@ function renderGroup() {
       <button class="member" data-action="share"><div class="avatar lg add">${ICON.plus}</div>Invite</button></div>
     <div class="section-title"><h2>Habits we track</h2><button class="link" data-action="new-habit">New habit</button></div>
     ${g.habits.map((h) => `<button class="habit-row" data-action="edit-habit" data-id="${h.id}">
-      <span class="bullet ${h.type}"></span>
+      ${rosette(h, 'bullet')}
       <span class="info"><b>${esc(h.name)}</b><small>${esc(habitSubtitle(h))}</small></span>
     </button>`).join('') || '<div class="empty">Add the first habit for this group.</div>'}
     ${canLeave ? `<button class="btn-secondary btn-danger" data-action="leave-group">Leave ${esc(g.name)}</button>` : ''}
@@ -718,13 +722,13 @@ function crossPostTargets(habitId) {
 function sheetLog(sh) {
   const g = G();
   const group = (type) => g.habits.filter((h) => h.type === type)
-    .map((h) => `<button class="chip ${sh.habitId === h.id ? 'on ' + h.type : ''}" data-action="pick-habit" data-id="${h.id}" aria-pressed="${sh.habitId === h.id}">${esc(h.name)}</button>`).join('');
+    .map((h) => `<button class="chip ${sh.habitId === h.id ? 'on inked ' + inkOf(h).k : ''}" data-action="pick-habit" data-id="${h.id}" aria-pressed="${sh.habitId === h.id}">${esc(h.name)}</button>`).join('');
   const h = habitIn(g.id, sh.habitId);
   const ph = !h ? '' : h.track === 'amount' ? (h.unit === '$' ? '$18' : `3 ${h.unit || ''}`.trim())
     : h.track === 'time' ? `20 ${h.unit || 'min'}` : h.unit ? `4 ${h.unit}` : '45 min';
   const targets = sh.habitId ? crossPostTargets(sh.habitId) : [];
   const word = h?.type === 'bad' ? 'own it' : 'lock in';
-  return `<div class="sheet log ${sh.busy ? 'busy' : ''} ${h?.type || ''}"><div class="sheet-inner">
+  return `<div class="sheet log ${sh.busy ? 'busy' : ''} ${inkOf(h).k}"><div class="sheet-inner">
     ${sheetHead('Log a habit')}
     ${!g.habits.length ? `<div class="empty"><b>No habits yet</b>Add one in the Group tab first.</div>` : ''}
     <div class="chips wrap">${group('good')}${group('bad')}</div>
@@ -744,6 +748,7 @@ function sheetLog(sh) {
       ${targets.map(({ g: tg }) => `<button type="button" class="toggle ${sh.also.includes(tg.id) ? 'on' : ''}" data-action="toggle-also" data-id="${tg.id}" aria-pressed="${sh.also.includes(tg.id)}"><span>${esc(tg.name)}</span><span class="check">${ICON.check}</span></button>`).join('')}` : ''}
   </div>
   <div class="stamp-dock"><button class="stamper" data-hold aria-label="${h ? `Post ${esc(h.name)}` : 'Pick a habit first'}" ${sh.habitId && !sh.busy ? '' : 'disabled'}>
+    ${BUTTON_WAVE}
     <span class="stamp-tool" aria-hidden="true"><i class="knob"></i><i class="neck"></i><i class="base"></i></span>
     <span class="stamp-label">Hold to ${word}</span><span class="stamp-fill" aria-hidden="true"></span>
   </button></div></div>`;
@@ -954,21 +959,61 @@ function lockMark() {
     <rect x="10" y="50" width="76" height="58" rx="15" fill="currentColor"/><circle class="keyhole" cx="48" cy="74" r="7"/><rect class="keyhole" x="45" y="76" width="6" height="16" rx="3"/></svg>`;
 }
 
+// ---------------------------------------------------------------- engraving
+// Fine linework like the patterns on banknotes. Each habit gets its own ink and rosette.
+const TAU = Math.PI * 2;
+// A closed curve around (c,c): radius R with n lobes of depth d, turned by p.
+function ring(R, n, d, p, steps, c) {
+  let s = '';
+  for (let i = 0; i < steps; i++) {
+    const t = (i / steps) * TAU, r = R * (1 + d * Math.cos(n * t + p));
+    s += (i ? 'L' : 'M') + (c + r * Math.cos(t)).toFixed(1) + ' ' + (c + r * Math.sin(t)).toFixed(1);
+  }
+  return s + 'Z';
+}
+const ROSETTES = [[9, 0.07], [12, 0.05], [6, 0.1], [16, 0.045]]; // the last one is for bad habits
+// Ink (k0-k2, or kb for bad) and rosette for a habit. The first nine good habits in a group all differ.
+function inkOf(h) {
+  if (!h) return { k: 'k0', r: 0 };
+  if (h.type === 'bad') return { k: 'kb', r: 3 };
+  const list = S.groups.find((g) => g.habits.some((x) => x.id === h.id))?.habits.filter((x) => x.type === 'good') || [];
+  const i = Math.max(0, list.findIndex((x) => x.id === h.id));
+  return { k: 'k' + (i % 3), r: (i + Math.floor(i / 3)) % 3 };
+}
+const rosette = (h, cls = '') => { const { k, r } = inkOf(h); return `<svg class="ros ${k} ${cls}" viewBox="0 0 100 100" aria-hidden="true"><use href="#ros${r}"/></svg>`; };
+function waves(w, h, rows, amp) {
+  let out = '';
+  for (let r = 0; r < rows; r++) {
+    let s = '';
+    for (let x = 0; x <= w; x += 4) s += (x ? 'L' : 'M') + x + ' ' + (h * (0.16 + 0.66 * r / rows) + amp * Math.sin(x / 34 + r * 0.34) * Math.cos(x / 97 - r * 0.1) + amp * 0.35 * Math.sin(x / 13 - r * 0.2)).toFixed(1);
+    out += `<path class="k${r % 3}" d="${s}"/>`;
+  }
+  return out;
+}
+const WAVE = `<svg class="wave" viewBox="0 0 440 80" preserveAspectRatio="none" aria-hidden="true">${waves(440, 80, 18, 10)}</svg>`;
+const BUTTON_WAVE = `<svg class="stamp-lines" viewBox="0 0 440 64" preserveAspectRatio="none" aria-hidden="true">${waves(440, 64, 14, 9)}</svg>`;
+const SEAL_OUTER = [...Array(9)].map((_, i) => ring(85, 22, 0.06, (i * TAU) / 9, 264, 100)).join('');
+const SEAL_INNER = [...Array(10)].map((_, i) => ring(30 + i * 1.7, 12, 0.1, i * 0.35, 180, 100)).join('');
+// Rosettes are drawn once and reused; their colors come from the ink class where they're used.
+document.body.insertAdjacentHTML('beforeend', `<svg width="0" height="0" style="position:absolute" aria-hidden="true">${ROSETTES.map(([n, d], i) =>
+  `<symbol id="ros${i}" viewBox="0 0 100 100" overflow="visible"><path d="${ring(46, n, d, 0, 120, 50)}" style="fill:var(--c)"/><path d="${[0, 1, 2, 3].map((q) => ring(37, n, d * 2.1, (q * TAU) / 4, 120, 50)).join('')}" style="fill:none;stroke:var(--bg);stroke-width:1.5;opacity:.75"/><circle cx="50" cy="50" r="25" style="fill:var(--c)"/></symbol>`).join('')}</svg>`);
+
 // The big ink impression: habit around the top, date around the bottom, padlock in the middle.
 function seal(h) {
   const good = h.type === 'good';
   const date = new Date().toLocaleDateString(undefined, { day: '2-digit', month: 'short', year: 'numeric' }).toUpperCase();
   const name = h.name.toUpperCase();
-  return `<svg class="seal ${h.type}" viewBox="0 0 200 200" aria-hidden="true">
-    <defs><path id="seal-top" d="M28 100a72 72 0 0 1 144 0"/><path id="seal-bot" d="M18 100a82 82 0 0 0 164 0"/>
-    <filter id="seal-ink" x="-5%" y="-5%" width="110%" height="110%"><feTurbulence type="fractalNoise" baseFrequency=".55" numOctaves="2" seed="4" result="n"/>
-      <feColorMatrix in="n" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 -7 4.6" result="m"/><feComposite in="SourceGraphic" in2="m" operator="in"/></filter></defs>
-    <g filter="url(#seal-ink)" fill="currentColor">
-      <circle cx="100" cy="100" r="94" fill="none" stroke="currentColor" stroke-width="6"/><circle cx="100" cy="100" r="61" fill="none" stroke="currentColor" stroke-width="2.5"/>
-      <text font-size="${name.length > 14 ? 14 : 18}"><textPath href="#seal-top" startOffset="50%" text-anchor="middle">${esc(name)}</textPath></text>
-      <text font-size="14"><textPath href="#seal-bot" startOffset="50%" text-anchor="middle">${esc(date)}</textPath></text>
-      <path d="M88 80v-9a12 12 0 0 1 24 0v9" fill="none" stroke="currentColor" stroke-width="6"/><rect x="80" y="78" width="40" height="30" rx="6"/>
-      <text x="100" y="132" font-size="17" text-anchor="middle">${good ? 'LOCKED IN' : 'OWNED IT'}</text>
+  const word = good ? 'LOCKED IN' : 'OWNED IT';
+  return `<svg class="seal ${inkOf(h).k}" viewBox="0 0 200 200" aria-hidden="true">
+    <defs><path id="seal-top" d="M39 100a61 61 0 0 1 122 0"/><path id="seal-bot" d="M29 100a71 71 0 0 0 142 0"/></defs>
+    <g fill="currentColor">
+      <path d="${SEAL_OUTER}" fill="none" stroke="currentColor" stroke-width=".9"/>
+      <circle cx="100" cy="100" r="96" fill="none" stroke="currentColor" stroke-width="3"/><circle cx="100" cy="100" r="77" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      <path d="${SEAL_INNER}" fill="none" stroke="currentColor" stroke-width=".8"/><circle cx="100" cy="100" r="27" class="seal-hole"/>
+      <text font-size="${Math.min(14, 260 / name.length).toFixed(1)}"><textPath href="#seal-top" startOffset="50%" text-anchor="middle">${esc(name)}</textPath></text>
+      <text font-size="11"><textPath href="#seal-bot" startOffset="50%" text-anchor="middle">${word}, ${esc(date)}</textPath></text>
+      <path d="M89 97v-8a11 11 0 0 1 22 0v8" fill="none" stroke="currentColor" stroke-width="5.5"/><rect x="82" y="95" width="36" height="26" rx="6"/>
+      <circle cx="100" cy="106" r="3.6" class="seal-hole"/><rect x="98.4" y="107" width="3.2" height="8" rx="1.6" class="seal-hole"/>
     </g></svg>`;
 }
 
@@ -1038,14 +1083,15 @@ function renderCalendar() {
     const t = day(k + 1), logs = all.filter((l) => startOfDay(l.ts) === t);
     const mine = logs.filter((l) => l.memberId === S.meId);
     const good = mine.some((l) => H(l).type === 'good'), bad = mine.some((l) => H(l).type === 'bad');
+    const stamp = mine.filter((l) => H(l).type === (good ? 'good' : 'bad')).sort((x, y) => x.ts - y.ts)[0];
     const friends = new Set(logs.filter((l) => l.memberId !== S.meId).map((l) => l.memberId)).size;
     const cls = [good ? 'good' : bad ? 'bad' : '', good && bad ? 'both' : '', t === today ? 'today' : '', t === ui.dayFilter ? 'sel' : ''].join(' ');
     const said = [good && 'you locked in', bad && 'you slipped', friends && `${plural(friends, 'friend')} posted`].filter(Boolean).join(', ') || 'nothing logged';
     return `<button class="day ${cls}" style="--r:${((k * 47) % 25) - 12}deg" data-action="day" data-t="${t}" ${t > today ? 'disabled' : ''} aria-pressed="${t === ui.dayFilter}" aria-label="${esc(fmtLongDate(t))}: ${said}">
-      <span class="ink">${k + 1}</span><span class="pals">${'<i></i>'.repeat(Math.min(friends, 5))}</span></button>`;
+      <span class="ink">${stamp ? rosette(H(stamp)) : ''}<b>${k + 1}</b></span><span class="pals">${'<i></i>'.repeat(Math.min(friends, 5))}</span></button>`;
   }).join('');
   const mon = (o) => `<button class="${ui.monthOffset === o ? 'on' : ''}" data-action="month" data-o="${o}" aria-pressed="${ui.monthOffset === o}">${new Date(now.getFullYear(), now.getMonth() + o, 1).toLocaleDateString(undefined, { month: 'short' })}</button>`;
-  return `<section class="cal" aria-label="Month">
+  return `${WAVE}<section class="cal" aria-label="Month">
     <div class="cal-head"><div><h1>${first.toLocaleDateString(undefined, { month: 'long' })}</h1><p>${plural(wins, 'win')}, ${plural(slips, 'slip')}</p></div><div class="months">${mon(-1)}${mon(0)}</div></div>
     <div class="sheet-month">${'MTWTFSS'.split('').map((d) => `<span class="dow" aria-hidden="true">${d}</span>`).join('')}${'<span></span>'.repeat((first.getDay() + 6) % 7)}${cells}</div>
   </section>`;
