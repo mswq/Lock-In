@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 
-const BLUE = [45, 63, 224], WHITE = [255, 255, 255];
+const BLUE = [45, 63, 224], INK = [20, 24, 26], WHITE = [255, 255, 255];
 
 function crc32(buf) {
   let c, crc = 0xffffffff;
@@ -21,22 +21,25 @@ function chunk(type, data) {
   return Buffer.concat([len, td, crc]);
 }
 
-// The app's padlock (lockMark in app.js), in its 96x112 drawing units.
-const inRound = (x, y, l, t, w, h, r) => {
-  const dx = Math.max(Math.abs(x - l - w / 2) - (w / 2 - r), 0), dy = Math.max(Math.abs(y - t - h / 2) - (h / 2 - r), 0);
-  return dx * dx + dy * dy <= r * r;
-};
-function inLock(x, y) {
-  if (Math.hypot(x - 48, y - 74) <= 7 || inRound(x, y, 45, 76, 6, 16, 3)) return false; // keyhole
-  if (inRound(x, y, 10, 50, 76, 58, 15)) return true;
-  if (y <= 34) return Math.abs(Math.hypot(x - 48, y - 34) - 22) <= 5;
-  return y <= 54 && Math.abs(Math.abs(x - 48) - 22) <= 5;
+// A rubber stamp tilted off its round mark, on a 180-unit square.
+const TILT = 24 * Math.PI / 180, COS = Math.cos(TILT), SIN = Math.sin(TILT);
+function inStamp(x, y) {
+  if (Math.hypot(x - 90, y - 51) <= 23) return true; // knob
+  if (y >= 66 && y <= 102 && Math.abs(x - 90) <= 9 + (y - 66) / 4) return true; // neck
+  const dx = Math.max(Math.abs(x - 90) - 31, 0); // base, rounded on top
+  return y >= 98 && y <= 124 && dx <= 13 && (y >= 111 || dx * dx + (y - 111) ** 2 <= 169);
+}
+function stampColor(x, y) {
+  // undo the tilt and lift to test against the upright stamp
+  const px = (x - 90) * COS + (y - 90) * SIN + 78, py = (y - 90) * COS - (x - 90) * SIN + 103;
+  if (inStamp(px, py)) return INK;
+  return ((x - 74) / 43) ** 2 + ((y - 133) / 17) ** 2 <= 1 ? BLUE : WHITE;
 }
 
-// Padlock centred on blue, `lockH` pixels tall, with 4x4 supersampling.
-function makeIcon(size, { full, lockH }) {
+// The stamp on white, with 4x4 supersampling.
+function makeIcon(size, { full, scale }) {
   const raw = Buffer.alloc((size * 4 + 1) * size);
-  const c = size / 2, u = 101 / lockH;
+  const c = size / 2, u = 180 / (size * scale);
   const inBg = (x, y) => {
     if (full) return true;
     const r = size * 0.22, hw = c;
@@ -51,7 +54,7 @@ function makeIcon(size, { full, lockH }) {
       for (let sy = 0; sy < S; sy++) for (let sx = 0; sx < S; sx++) {
         const px = x + (sx + 0.5) / S, py = y + (sy + 0.5) / S;
         if (!inBg(px, py)) continue;
-        const col = inLock(48 + (px - c) * u, 57.5 + (py - c) * u) ? WHITE : BLUE;
+        const col = stampColor(90 + (px - c) * u, 90 + (py - c) * u);
         acc[0] += col[0]; acc[1] += col[1]; acc[2] += col[2]; acc[3] += 255;
       }
       const n = S * S, o = y * (size * 4 + 1) + 1 + x * 4;
@@ -71,7 +74,7 @@ function makeIcon(size, { full, lockH }) {
 
 const out = path.join(__dirname, '..', 'icons');
 fs.mkdirSync(out, { recursive: true });
-const icon = (size, full, scale = 1) => makeIcon(size, { full, lockH: size * 0.56 * scale });
+const icon = (size, full, scale = 1) => makeIcon(size, { full, scale });
 fs.writeFileSync(path.join(out, 'icon-192.png'), icon(192, false));
 fs.writeFileSync(path.join(out, 'icon-512.png'), icon(512, false));
 fs.writeFileSync(path.join(out, 'maskable-512.png'), icon(512, true, 0.85));
