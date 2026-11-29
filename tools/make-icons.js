@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 
-const BG = [11, 140, 136], LIME = [255, 255, 255], INK = [11, 140, 136];
+const BLUE = [45, 63, 224], WHITE = [255, 255, 255];
 
 function crc32(buf) {
   let c, crc = 0xffffffff;
@@ -21,20 +21,22 @@ function chunk(type, data) {
   return Buffer.concat([len, td, crc]);
 }
 
-// Coverage of a rounded rectangle centred at (cx,cy), half-size (hw,hh), radius r — with 4x4 supersampling.
-function makeIcon(size, { full, circleR, plusLen, plusW }) {
+// The app's padlock (lockMark in app.js), in its 96x112 drawing units.
+const inRound = (x, y, l, t, w, h, r) => {
+  const dx = Math.max(Math.abs(x - l - w / 2) - (w / 2 - r), 0), dy = Math.max(Math.abs(y - t - h / 2) - (h / 2 - r), 0);
+  return dx * dx + dy * dy <= r * r;
+};
+function inLock(x, y) {
+  if (Math.hypot(x - 48, y - 74) <= 7 || inRound(x, y, 45, 76, 6, 16, 3)) return false; // keyhole
+  if (inRound(x, y, 10, 50, 76, 58, 15)) return true;
+  if (y <= 34) return Math.abs(Math.hypot(x - 48, y - 34) - 22) <= 5;
+  return y <= 54 && Math.abs(Math.abs(x - 48) - 22) <= 5;
+}
+
+// Padlock centred on blue, `lockH` pixels tall, with 4x4 supersampling.
+function makeIcon(size, { full, lockH }) {
   const raw = Buffer.alloc((size * 4 + 1) * size);
-  const c = size / 2;
-  const inPlus = (x, y) => {
-    const dx = Math.abs(x - c), dy = Math.abs(y - c), hl = plusLen / 2, hw = plusW / 2;
-    const bar = (a, b) => {
-      // rounded bar: |a| <= hl - hw  & |b|<=hw, or within cap circles
-      if (a <= hl - hw && b <= hw) return true;
-      const ex = a - (hl - hw);
-      return ex > 0 && ex * ex + b * b <= hw * hw;
-    };
-    return bar(dx, dy) || bar(dy, dx);
-  };
+  const c = size / 2, u = 101 / lockH;
   const inBg = (x, y) => {
     if (full) return true;
     const r = size * 0.22, hw = c;
@@ -49,9 +51,7 @@ function makeIcon(size, { full, circleR, plusLen, plusW }) {
       for (let sy = 0; sy < S; sy++) for (let sx = 0; sx < S; sx++) {
         const px = x + (sx + 0.5) / S, py = y + (sy + 0.5) / S;
         if (!inBg(px, py)) continue;
-        let col = BG;
-        const d2 = (px - c) ** 2 + (py - c) ** 2;
-        if (d2 <= circleR * circleR) col = inPlus(px, py) ? INK : LIME;
+        const col = inLock(48 + (px - c) * u, 57.5 + (py - c) * u) ? WHITE : BLUE;
         acc[0] += col[0]; acc[1] += col[1]; acc[2] += col[2]; acc[3] += 255;
       }
       const n = S * S, o = y * (size * 4 + 1) + 1 + x * 4;
@@ -71,9 +71,9 @@ function makeIcon(size, { full, circleR, plusLen, plusW }) {
 
 const out = path.join(__dirname, '..', 'icons');
 fs.mkdirSync(out, { recursive: true });
-const icon = (size, full, scale = 1) => makeIcon(size, { full, circleR: size * 0.34 * scale, plusLen: size * 0.3 * scale, plusW: size * 0.075 * scale });
+const icon = (size, full, scale = 1) => makeIcon(size, { full, lockH: size * 0.56 * scale });
 fs.writeFileSync(path.join(out, 'icon-192.png'), icon(192, false));
 fs.writeFileSync(path.join(out, 'icon-512.png'), icon(512, false));
-fs.writeFileSync(path.join(out, 'maskable-512.png'), icon(512, true, 0.78));
+fs.writeFileSync(path.join(out, 'maskable-512.png'), icon(512, true, 0.85));
 fs.writeFileSync(path.join(out, 'apple-touch-icon.png'), icon(180, true));
 console.log('icons written to', out);
