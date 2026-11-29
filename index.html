@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Lock-In</title>
   <meta name="description" content="Track good and bad habits with your friends.">
-  <meta name="theme-color" content="#e6eff2">
+  <meta name="theme-color" content="#f5f2ee">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -19,10 +19,21 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+  <div id="intro" aria-hidden="true"><div class="press"></div></div>
+  <script>
+    // The opening animation never holds the app up: it goes away by itself even if the press doesn't load.
+    function endIntro() { if (window.Press) window.Press.hurry = window.Press.introducing; const i = document.getElementById('intro'); if (!i || i.classList.contains('gone')) return; i.classList.add('gone'); setTimeout(() => i.remove(), 340); }
+    function pressOff() { window.pressFailed = true; window.mountPress?.(); endIntro(); }
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) document.getElementById('intro').remove();
+    setTimeout(() => { if (!window.Press) endIntro(); }, 3500);
+    setTimeout(endIntro, 6500);
+  </script>
   <div id="app" class="app"></div>
   <div id="sheet-root"></div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="config.js"></script>
   <script src="app.js"></script>
+  <script src="vendor/three.min.js" defer onerror="pressOff()"></script>
+  <script src="press.js" defer onerror="pressOff()"></script>
 </body>
 </html>

@@ -1,0 +1,39 @@
+<!doctype html>
+<!-- Makes the foil pictures in /foil. Open through a local server that also serves /vendor; window.foils holds name -> data URL. -->
+<meta charset="utf-8"><body style="background:#f5f2ee">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@600&display=swap">
+<script src="/vendor/three.min.js"></script>
+<script>
+const FOIL = { k0: '#35b5c0', k1: '#a596e2', k2: '#5bc09f', kb: '#e0567a' }, lin = (c) => new THREE.Color(c).convertSRGBToLinear();
+function cv(w, h = w) { const c = document.createElement('canvas'); c.width = w; c.height = h; return [c, c.getContext('2d')]; }
+const tex = (c) => { const t = new THREE.CanvasTexture(c); t.anisotropy = 8; return t; };
+function arcText(x, t, r, mid, top, gap) { for (let i = 0; i < t.length; i++) { const a = mid + (top ? 1 : -1) * (i - (t.length - 1) / 2) * gap; x.save(); x.translate(256 + Math.cos(a) * r, 256 + Math.sin(a) * r); x.rotate(a + (top ? Math.PI / 2 : -Math.PI / 2)); x.fillText(t[i], 0, 0); x.restore(); } }
+function lock(x, X, Y, s) { x.lineWidth = s * .17; x.beginPath(); x.moveTo(X - s * .28, Y); x.lineTo(X - s * .28, Y - s * .22); x.arc(X, Y - s * .22, s * .28, Math.PI, 0); x.lineTo(X + s * .28, Y); x.stroke(); x.beginPath(); x.roundRect(X - s * .46, Y - s * .04, s * .92, s * .66, s * .13); x.fill(); x.fillStyle = '#555'; x.beginPath(); x.arc(X, Y + s * .22, s * .1, 0, 7); x.fill(); }
+const R = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true }); R.setSize(720, 720); R.outputEncoding = THREE.sRGBEncoding; R.physicallyCorrectLights = true;
+const sc = new THREE.Scene(), cam = new THREE.PerspectiveCamera(20, 1, .1, 50); cam.position.z = 4.4;
+const env = new THREE.Scene(); env.add(new THREE.Mesh(new THREE.BoxGeometry(20, 20, 20), new THREE.MeshBasicMaterial({ color: lin('#77736d'), side: THREE.BackSide })));
+for (const [x, y, z, w, h, i] of [[-5, 7, 5, 6, 5, 3.4], [7, -2, 6, 3, 8, 1.3], [1, 8, 1, 10, 2, 2], [-8, -5, 4, 3, 5, .5], [-1, 3, 9.4, 16, 5, 1.5], [2, -2, 9.6, 14, 4, .75]]) { const p = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: new THREE.Color('#fffaf3').multiplyScalar(i), side: THREE.DoubleSide })); p.position.set(x, y, z); p.lookAt(0, 0, 0); env.add(p); }
+sc.environment = new THREE.PMREMGenerator(R).fromScene(env, .02).texture;
+const l = new THREE.DirectionalLight('#fff', 2.2); l.position.set(-3, 4, 3); sc.add(l);
+// r >= 0 is a day seal with a clear middle for the number; otherwise the full seal with words and padlock.
+function make(k, r, px) {
+  const day = r >= 0, [c, x] = cv(512); x.fillStyle = '#555'; x.fillRect(0, 0, 512, 512); x.fillStyle = x.strokeStyle = '#fff'; x.textAlign = 'center'; x.textBaseline = 'middle';
+  const lobes = day ? [9, 13, 6, 17][r] : 26;
+  x.lineWidth = day ? 8 : 3; for (let j = 0; j < (day ? 3 : 8); j++) { x.beginPath(); for (let q = 0; q <= 720; q++) { const a = q / 360 * Math.PI, d = (day ? 192 : 222) + (day ? 30 : 11) * Math.cos(lobes * a + j * Math.PI / (day ? 1.5 : 4)); x.lineTo(256 + Math.cos(a) * d, 256 + Math.sin(a) * d); } x.stroke(); }
+  x.lineWidth = day ? 12 : 7; for (const d of day ? [136] : [200, 136]) { x.beginPath(); x.arc(256, 256, d, 0, 7); x.stroke(); }
+  if (!day) { x.font = '600 40px "Geist Mono"'; arcText(x, k === 'kb' ? 'OWNED IT' : 'LOCKED IN', 168, -Math.PI / 2, true, .2); arcText(x, k === 'kb' ? 'STAYED HONEST' : 'KEPT MY WORD', 168, Math.PI / 2, false, .175); lock(x, 256, 250, 130); }
+  const [b, bx] = cv(512); bx.filter = `blur(${day ? 4 : 2.2}px)`; bx.drawImage(c, 0, 0);
+  const shp = new THREE.Shape(), teeth = day ? [24, 18, 30, 12][r] : 36; for (let q = 0; q <= 288; q++) { const a = q / 144 * Math.PI, d = .735 + (day ? .03 : .02) * Math.cos(teeth * a); q ? shp.lineTo(Math.cos(a) * d, Math.sin(a) * d) : shp.moveTo(d, 0); }
+  const g = new THREE.ShapeGeometry(shp), p = g.attributes.position, u = g.attributes.uv; for (let q = 0; q < p.count; q++) u.setXY(q, p.getX(q) / 1.5 + .5, p.getY(q) / 1.5 + .5);
+  const m = new THREE.Mesh(g, new THREE.MeshPhysicalMaterial({ color: lin(FOIL[k]), metalness: 1, roughness: .33, bumpMap: tex(b), bumpScale: day ? .05 : .035, clearcoat: .25 })); m.rotation.set(-.12, .14, 0);
+  sc.add(m); R.render(sc, cam); sc.remove(m);
+  const [o, ox] = cv(px); ox.imageSmoothingQuality = 'high'; ox.drawImage(R.domElement, 0, 0, px, px); document.body.append(o); return o.toDataURL('image/webp', .9);
+}
+document.fonts.load('600 40px "Geist Mono"', 'LOCK').then(() => {
+  const f = {};
+  for (const k of ['k0', 'k1', 'k2']) for (const r of [0, 1, 2]) f[`day-${k}-${r}`] = make(k, r, 128);
+  f['day-kb-3'] = make('kb', 3, 128);
+  for (const k in FOIL) f['seal-' + k] = make(k, -1, 480);
+  window.foils = f;
+});
+</script>

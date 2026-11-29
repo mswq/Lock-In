@@ -182,7 +182,7 @@ async function refresh() {
     }
     ensureRealtime();
     await maybeAutoJoin();
-    renderMain();
+    if (typing()) deferredRefresh = true; else renderMain();
   })();
   await refreshing;
   refreshing = null;
@@ -191,10 +191,11 @@ async function refresh() {
 
 // Re-render from the server when anything changes, but don't wipe out what someone is typing.
 let refreshTimer = null, deferredRefresh = false;
+const typing = () => document.activeElement?.closest('#app form, #app input, #app textarea');
 function scheduleRefresh() {
   clearTimeout(refreshTimer);
   refreshTimer = setTimeout(() => {
-    if (document.activeElement?.closest('#app form, #app input, #app textarea')) { deferredRefresh = true; return; }
+    if (typing()) { deferredRefresh = true; return; }
     refresh();
   }, 500);
 }
@@ -414,9 +415,10 @@ function weekScore(g, from = startOfWeek(Date.now())) {
 
 // ---------------------------------------------------------------- UI state
 const ui = {
-  tab: 'feed', filter: 'all', openComments: new Set(), weekOffset: 0, lbIndex: 0, sheet: null,
+  tab: 'today', filter: 'all', openComments: new Set(), weekOffset: 0, lbIndex: 0, sheet: null,
   auth: { step: 'email', email: '', error: '', busy: false }, setup: { error: '', busy: false }, loadError: false,
   pendingJoin: null,
+  log: null, // the card on the press: what's being logged
   monthOffset: 0, dayFilter: null, // calendar: month shown, day the feed is filtered to
 };
 let installPrompt = null;
@@ -442,18 +444,23 @@ function render() { renderMain(); renderSheet(); }
 
 function renderMain() {
   const app = $('#app');
+  captureLogFields();
+  // Don't swap the button out from under a finger, or the card out of a moving press.
+  if (S && ui.tab === 'today' && $('#today')?.dataset.g === S.activeGroupId && (hold || ui.log?.busy)) { ui.stale = true; return; }
+  ui.stale = false;
   if (SYNC && !sb) { app.innerHTML = renderSplash(ui.loadError ? 'Can’t reach Lock-In. Check your connection.' : ''); return; }
   if (SYNC && !session) { app.innerHTML = renderSignIn(); return; }
   if (!S) { app.innerHTML = SYNC ? renderSplash(ui.loadError ? 'Couldn’t load your groups.' : '') : renderOnboarding(); return; }
   if (SYNC && !member(S.meId).name) { app.innerHTML = renderNameStep(); return; }
   if (!S.groups.length) { app.innerHTML = renderFirstGroup(); return; }
-  const body = { feed: renderFeed, stats: renderStats, group: renderGroup }[ui.tab]();
+  const body = { today: renderToday, feed: renderFeed, stats: renderStats, group: renderGroup }[ui.tab]();
   app.innerHTML = body + renderNav();
   hydratePhotos(app);
+  mountPress();
 }
 
 function renderSplash(error) {
-  return `<div class="stage">${WAVE}<div class="stage-form ${error ? '' : 'busy'}">${lockMark()}
+  return `<div class="stage"><div class="stage-form ${error ? '' : 'busy'}">${sealMark()}
     <h1 class="stage-title">${error ? esc(error) : 'One second.'}</h1>
     ${error ? '<button class="btn-primary" data-action="retry">Try again</button>' : '<p class="stage-hint">Getting your groups.</p>'}
   </div></div>`;
@@ -462,9 +469,9 @@ function renderSplash(error) {
 function renderSignIn() {
   const a = ui.auth;
   const email = a.step === 'email';
-  return `<div class="stage">${WAVE}
+  return `<div class="stage">
     <form class="stage-form ${a.busy ? 'busy' : ''}" id="${email ? 'email-form' : 'code-form'}">
-      ${lockMark()}
+      ${sealMark()}
       <h1 class="stage-title">${email ? 'Lock in with your friends.' : 'Check your email.'}</h1>
       ${email ? `
         <label class="label" for="si-email">Email</label>
@@ -481,9 +488,9 @@ function renderSignIn() {
 }
 
 function renderNameStep() {
-  return `<div class="stage">${WAVE}
+  return `<div class="stage">
     <form class="stage-form ${ui.setup.busy ? 'busy' : ''}" id="name-form">
-      ${lockMark()}
+      ${sealMark()}
       <h1 class="stage-title">What should friends call you?</h1>
       <label class="label" for="nm">Your name</label>
       <input class="field" id="nm" name="name" maxlength="24" autocomplete="given-name" placeholder="Alex" required>
@@ -495,9 +502,9 @@ function renderNameStep() {
 
 function renderFirstGroup() {
   const s = ui.setup;
-  return `<div class="stage">${WAVE}
+  return `<div class="stage">
     <form class="stage-form ${s.busy ? 'busy' : ''}" id="first-join-form">
-      ${lockMark()}
+      ${sealMark()}
       <h1 class="stage-title">Join your crew.</h1>
       <label class="label" for="fj-code">Invite code</label>
       <input class="field code-input" id="fj-code" name="code" minlength="13" maxlength="13" placeholder="LOCK-7Q2MX4KP" autocomplete="off" autocapitalize="characters" value="${esc(ui.pendingJoin || '')}" required>
@@ -517,17 +524,17 @@ function renderFirstGroup() {
 function renderNav() {
   const b = (tab, label) => `<button class="${ui.tab === tab ? 'on' : ''}" data-action="tab" data-tab="${tab}">${label}</button>`;
   return `<nav class="nav"><div class="nav-inner">
+    ${b('today', 'Today')}
     ${b('feed', 'Feed')}
     ${b('stats', 'Stats')}
     ${b('group', 'Group')}
-    <button class="fab" data-action="open-log" aria-label="Log a habit">${ICON.plus}</button>
   </div></nav>`;
 }
 
 function renderOnboarding() {
-  return `<div class="stage">${WAVE}
+  return `<div class="stage">
     <form class="stage-form" id="onboard-form">
-      ${lockMark()}
+      ${sealMark()}
       <h1 class="stage-title">Lock in with your friends.</h1>
       <label class="label" for="ob-name">Your name</label>
       <input class="field" id="ob-name" name="name" placeholder="Alex" maxlength="24" autocomplete="given-name" required>
@@ -544,24 +551,88 @@ function groupSwitcher() {
     <span>${esc(G().name)}</span>${ICON.chev}</button>`;
 }
 
+function topBar() {
+  const unread = activityItems().some((a) => a.ts > (G().lastSeen || 0));
+  return `<header class="top">
+      ${groupSwitcher()}
+      <button class="icon-btn" data-action="open-activity" aria-label="Activity${unread ? ', new' : ''}">${ICON.bell}${unread ? '<span class="dot"></span>' : ''}</button>
+    </header>`;
+}
+
+// ---------------------------------------------------------------- today: the seal press
+function newLog() {
+  const g = G(), first = g.habits.find((h) => h.type === 'good') || g.habits[0];
+  return { gid: g.id, habitId: first?.id, note: '', amount: '', photoBlob: null, photoUrl: null, also: [], busy: false, sealed: null };
+}
+function currentLog() {
+  if (ui.log?.gid !== G().id || (!ui.log.sealed && !habitIn(G().id, ui.log.habitId))) ui.log = newLog();
+  return ui.log;
+}
+const cardFor = (h) => ({ holder: member(S.meId).name, habit: h?.name || '', date: new Date().toLocaleDateString(undefined, { day: '2-digit', month: 'short' }), ink: inkOf(h).k });
+
+// Put the 3D press (or, if it couldn't start, a picture of it) into the Today tab.
+function mountPress() {
+  const slot = $('#press-slot');
+  if (!slot || !ui.log) return;
+  const p = window.Press, sealed = ui.log.sealed;
+  if (!p) { if (window.pressFailed) slot.innerHTML = `<img class="press-still ${sealed ? 'seal-still' : ''}" src="foil/${sealed ? `seal-${sealed.k}` : 'press'}.webp" alt="">`; return; }
+  if (p.introducing) return;
+  p.mount(slot);
+  if (p.busy || ui.log.busy || sealed || hold) return;
+  if (p.out || p.at) p.reset();
+  p.set(cardFor(habitIn(G().id, ui.log.habitId)));
+}
+
+function renderToday() {
+  const g = G(), sh = currentLog();
+  const h = habitIn(g.id, sh.habitId);
+  const chips = (type) => g.habits.filter((x) => x.type === type)
+    .map((x) => `<button class="chip ${sh.habitId === x.id ? 'on' : ''}" data-action="pick-habit" data-id="${x.id}" aria-pressed="${sh.habitId === x.id}"><i class="${inkOf(x).k}"></i>${esc(x.name)}</button>`).join('');
+  const ph = !h ? '' : h.track === 'amount' ? (h.unit === '$' ? '$18' : `3 ${h.unit || ''}`.trim())
+    : h.track === 'time' ? `20 ${h.unit || 'min'}` : h.unit ? `4 ${h.unit}` : '45 min';
+  const targets = sh.habitId ? crossPostTargets(sh.habitId) : [];
+  const last = S.logs.filter((l) => l.groupId === g.id && l.memberId === S.meId && H(l)).sort((a, b) => b.ts - a.ts)[0];
+  const form = sh.sealed ? `<div class="sealed" role="status"><h1 class="big">${sh.sealed.type === 'good' ? 'Locked in.' : 'Owned it.'}</h1>
+      <p>${esc(sh.sealed.name)}${sh.sealed.streak > 1 ? `, ${sh.sealed.streak} days in a row` : sh.sealed.type === 'good' ? ', sealed for today' : '. Tomorrow’s a new day.'}</p>
+      <button class="btn-primary" data-action="next-card">Next card</button>
+      <button class="link" data-action="see-feed">See it in the feed</button></div>`
+    : !g.habits.length ? '<div class="empty"><b>No habits yet</b>Add one in the Group tab first.</div>'
+    : `<div class="chips wrap">${chips('good')}${chips('bad')}</div>
+      <label class="sr" for="log-note">What happened?</label>
+      <textarea class="field line" id="log-note" maxlength="500" rows="1" placeholder="What happened?">${esc(sh.note || '')}</textarea>
+      <div class="slip-row">
+        <label class="sr" for="log-amount">Amount (optional)</label>
+        <input class="field line" id="log-amount" maxlength="40" autocomplete="off" placeholder="${esc(ph)}" value="${esc(sh.amount || '')}">
+        <label class="slip-photo" for="photo-input">${sh.photoUrl ? `<img src="${sh.photoUrl}" alt="Selected photo">` : `${ICON.camera}<span>${h && h.askPhoto ? 'Add photo' : 'Photo'}</span>`}</label>
+        <input id="photo-input" type="file" accept="image/*" class="sr">
+      </div>
+      ${sh.photoUrl ? '<button class="link drop-photo" data-action="remove-photo" type="button">Remove photo</button>' : ''}
+      ${targets.length ? `<div class="label also">Also post to</div>
+        ${targets.map(({ g: tg }) => `<button type="button" class="toggle ${sh.also.includes(tg.id) ? 'on' : ''}" data-action="toggle-also" data-id="${tg.id}" aria-pressed="${sh.also.includes(tg.id)}"><span>${esc(tg.name)}</span><span class="check">${ICON.check}</span></button>`).join('')}` : ''}
+      <button class="btn-primary hold ${inkOf(h).k}" data-hold aria-label="${h ? `Post ${esc(h.name)}` : 'Pick a habit first'}" ${h ? '' : 'disabled'}><i aria-hidden="true"></i><span>Hold to ${h?.type === 'bad' ? 'own it' : 'lock in'}</span></button>`;
+  return `${topBar()}
+    <div id="today" data-g="${g.id}">
+      <div id="press-slot" class="press"></div>
+      ${form}
+    </div>
+    ${renderCalendar()}
+    ${last ? `<h2 class="latest">Latest seal</h2><article class="paper">${paperBody(last)}</article>` : ''}`;
+}
+
 function renderFeed() {
   const g = G();
   const posts = groupLogs(g)
     .filter((l) => (ui.filter === 'all' || l.habitId === ui.filter) && (ui.dayFilter == null || startOfDay(l.ts) === ui.dayFilter))
     .sort((a, b) => b.ts - a.ts).slice(0, 80);
   const chip = (id, label) => `<button class="chip ${ui.filter === id ? 'on' : ''}" data-action="filter" data-id="${id}" aria-pressed="${ui.filter === id}">${esc(label)}</button>`;
-  const unread = activityItems().some((a) => a.ts > (g.lastSeen || 0));
   return `
-    <header class="top">
-      ${groupSwitcher()}
-      <button class="icon-btn" data-action="open-activity" aria-label="Activity${unread ? ', new' : ''}">${ICON.bell}${unread ? '<span class="dot"></span>' : ''}</button>
-    </header>
-    ${renderCalendar()}
+    ${topBar()}
+    <h1 class="big">Feed</h1>
     ${installPrompt ? `<div class="notice"><div><b>Install Lock-In</b>Add it to your home screen.</div><button class="btn-small" data-action="install">Install</button></div>` : ''}
     ${g.memberIds.length === 1 ? `<div class="notice"><div><b>It’s just you so far</b>Invite code ${esc(g.code)}</div><button class="btn-small" data-action="share">Invite</button></div>` : ''}
     <div class="chips">${chip('all', 'All')}${g.habits.map((h) => chip(h.id, h.name)).join('')}</div>
     ${ui.dayFilter != null ? `<div class="day-filter"><b>${fmtLongDate(ui.dayFilter)}</b><button class="link" data-action="clear-day">Show all days</button></div>` : ''}
-    <div class="feed">${posts.length ? posts.map(renderPost).join('') : `<div class="empty">${ui.dayFilter != null || ui.filter !== 'all' ? '<b>Nothing here</b>No posts match.' : `<b>Start the feed</b>Tap + to log your first habit in ${esc(g.name)}.`}</div>`}</div>
+    <div class="feed">${posts.length ? posts.map(renderPost).join('') : `<div class="empty">${ui.dayFilter != null || ui.filter !== 'all' ? '<b>Nothing here</b>No posts match.' : `<b>Start the feed</b>Seal your first card on Today and it shows up here.`}</div>`}</div>
   `;
 }
 
@@ -572,23 +643,31 @@ function avatar(id, size = '') {
   return `<div class="avatar ${size} t-${tone}">${esc(initials(m.name || '?'))}${m.avatar ? `<img data-avatar="${esc(m.avatar)}" ${url ? `src="${url}"` : ''} alt="">` : ''}</div>`;
 }
 
-function renderPost(l) {
+// The printed side of a card: what, when, and the seal, tilted the same way every time.
+function paperBody(l) {
   const h = H(l);
   const streak = h.type === 'good' ? goodStreak(l.groupId, l.memberId, h.id, l.ts) : 0;
-  const meta = [l.amount ? esc(l.amount) : '', streak > 1 ? `${streak}-day streak` : ''].filter(Boolean).join(' · ');
+  const meta = [l.amount ? esc(l.amount) : '', streak > 1 ? `${streak}-day streak` : ''].filter(Boolean).join(', ');
+  const tilt = [...String(l.id)].reduce((n, c) => n + c.charCodeAt(0), 0) % 31 - 15;
+  return `${l.photo ? `<div class="photo"><img data-photo="${esc(l.photo)}" alt="Photo for ${esc(h.name)}"></div>` : ''}
+    <div class="print"><div>
+      <dl><div><dt>Habit</dt><dd>${esc(h.name)}</dd></div><div><dt>Date</dt><dd>${esc(new Date(l.ts).toLocaleDateString(undefined, { day: '2-digit', month: 'short' }))}</dd></div></dl>
+      ${l.note ? `<p class="note">${esc(l.note)}</p>` : ''}
+      ${meta ? `<p class="meta">${meta}</p>` : ''}
+    </div><img class="seal" src="foil/seal-${inkOf(h).k}.webp" alt="" style="--r:${tilt}deg"></div>`;
+}
+
+function renderPost(l) {
   const propped = l.props.includes(S.meId);
   const mine = l.memberId === S.meId;
   const open = ui.openComments.has(l.id);
   const nc = l.comments.length;
-  return `<article class="post ${inkOf(h).k}">
-    ${rosette(h, 'mark')}
+  return `<article class="paper post">
     <div class="post-head">
-      ${avatar(l.memberId, 'sm')}<b>${esc(memberName(l.memberId))}</b><span class="habit">${esc(h.name)}</span>
+      ${avatar(l.memberId, 'sm')}<b>${esc(memberName(l.memberId))}</b>
       <time>${timeAgo(l.ts)}</time>
     </div>
-    ${l.photo ? `<div class="photo"><img data-photo="${esc(l.photo)}" alt="Photo for ${esc(h.name)}"></div>` : ''}
-    ${l.note ? `<p class="note">${esc(l.note)}</p>` : ''}
-    ${meta ? `<p class="meta">${meta}</p>` : ''}
+    ${paperBody(l)}
     <div class="post-actions">
       <button class="act ${propped ? 'on' : ''}" data-action="prop" data-id="${l.id}" ${mine ? 'disabled' : ''} aria-label="Props, ${l.props.length}" aria-pressed="${propped}">${ICON.heart}<span>${l.props.length || ''}</span></button>
       <button class="act" data-action="toggle-comments" data-id="${l.id}" aria-label="Comments, ${nc}" aria-expanded="${open}">${ICON.chat}<span>${nc || ''}</span></button>
@@ -655,7 +734,6 @@ function renderStats() {
 
   return `
     <header class="top">${groupSwitcher()}</header>
-    ${WAVE}
     <h1 class="big">${ui.weekOffset === 0 ? 'This week' : ui.weekOffset === -1 ? 'Last week' : 'Your week'}</h1>
     <div class="week-nav">
       <button data-action="week" data-d="-1" aria-label="Previous week">${ICON.left}</button>
@@ -670,7 +748,7 @@ function renderStats() {
       <div class="hgrid"><h3>Habits</h3>${'MTWTFSS'.split('').map((d) => `<div class="dow">${d}</div>`).join('')}${grid}</div>
     </div>
     ${ui.weekOffset === 0 ? `<div class="block"><h3>Streaks</h3>${streaks.length
-      ? `<div class="streaks">${streaks.slice(0, 4).map((s) => `<div class="streak ${s.k}"><b>${plural(s.n, 'day')}</b><small>${esc(s.label)}</small></div>`).join('')}</div>`
+      ? `<div class="streaks">${streaks.slice(0, 4).map((s) => `<div class="streak ${s.k}"><img src="foil/seal-${s.k}.webp" alt=""><div><b>${plural(s.n, 'day')}</b><small>${esc(s.label)}</small></div></div>`).join('')}</div>`
       : '<div class="sub">Log a habit two days in a row to start a streak.</div>'}</div>` : ''}
     ${lb}
   `;
@@ -687,7 +765,6 @@ function renderGroup() {
   const canLeave = SYNC || S.groups.length > 1;
   return `
     <header class="top">${groupSwitcher()}</header>
-    ${WAVE}
     <div class="group-title"><h1 class="big">${esc(g.name)}</h1><button class="icon-btn" data-action="rename-group" aria-label="Rename group">${ICON.pencil}</button></div>
     <div class="invite"><div><span class="sub">Invite code</span><div class="code">${esc(g.code)}</div></div>
       <button class="btn-small" data-action="share">Share</button></div>
@@ -728,7 +805,7 @@ function renderSheet() {
   const sh = ui.sheet;
   if (!sh || !S) { root.innerHTML = ''; document.body.style.overflow = ''; return; }
   document.body.style.overflow = 'hidden';
-  root.innerHTML = { log: sheetLog, habit: sheetHabit, activity: sheetActivity, groups: sheetGroups, 'new-group': sheetNewGroup, join: sheetJoin, pfp: sheetPfp, push: sheetPush }[sh.kind](sh);
+  root.innerHTML = { habit: sheetHabit, activity: sheetActivity, groups: sheetGroups, 'new-group': sheetNewGroup, join: sheetJoin, pfp: sheetPfp, push: sheetPush }[sh.kind](sh);
   hydratePhotos(root);
 }
 
@@ -779,41 +856,6 @@ function crossPostTargets(habitId) {
   if (!h) return [];
   const name = h.name.trim().toLowerCase();
   return S.groups.filter((g) => g.id !== G().id).map((g) => ({ g, h: g.habits.find((x) => x.name.trim().toLowerCase() === name) })).filter((x) => x.h);
-}
-
-function sheetLog(sh) {
-  const g = G();
-  const group = (type) => g.habits.filter((h) => h.type === type)
-    .map((h) => `<button class="chip ${sh.habitId === h.id ? 'on inked ' + inkOf(h).k : ''}" data-action="pick-habit" data-id="${h.id}" aria-pressed="${sh.habitId === h.id}">${esc(h.name)}</button>`).join('');
-  const h = habitIn(g.id, sh.habitId);
-  const ph = !h ? '' : h.track === 'amount' ? (h.unit === '$' ? '$18' : `3 ${h.unit || ''}`.trim())
-    : h.track === 'time' ? `20 ${h.unit || 'min'}` : h.unit ? `4 ${h.unit}` : '45 min';
-  const targets = sh.habitId ? crossPostTargets(sh.habitId) : [];
-  const word = h?.type === 'bad' ? 'own it' : 'lock in';
-  return `<div class="sheet log ${sh.busy ? 'busy' : ''} ${inkOf(h).k}"><div class="sheet-inner">
-    ${sheetHead('Log a habit')}
-    ${!g.habits.length ? `<div class="empty"><b>No habits yet</b>Add one in the Group tab first.</div>` : ''}
-    <div class="chips wrap">${group('good')}${group('bad')}</div>
-    <div class="slip">
-      <label class="sr" for="log-note">What happened?</label>
-      <textarea class="field line" id="log-note" maxlength="500" rows="2" placeholder="What happened?">${esc(sh.note || '')}</textarea>
-      <div class="slip-row">
-        <label class="sr" for="log-amount">Amount (optional)</label>
-        <input class="field line" id="log-amount" maxlength="40" placeholder="${esc(ph)}" value="${esc(sh.amount || '')}">
-        <label class="slip-photo" for="photo-input">${sh.photoUrl ? `<img src="${sh.photoUrl}" alt="Selected photo">` : `${ICON.camera}<span>${h && h.askPhoto ? 'Add photo' : 'Photo'}</span>`}</label>
-        <input id="photo-input" type="file" accept="image/*" class="sr">
-      </div>
-      ${sh.photoUrl ? '<button class="link" data-action="remove-photo" type="button">Remove photo</button>' : ''}
-      <div class="target"><span>Stamp here</span><div class="impression">${h ? seal(h) : ''}</div></div>
-    </div>
-    ${targets.length ? `<div class="label">Also post to</div>
-      ${targets.map(({ g: tg }) => `<button type="button" class="toggle ${sh.also.includes(tg.id) ? 'on' : ''}" data-action="toggle-also" data-id="${tg.id}" aria-pressed="${sh.also.includes(tg.id)}"><span>${esc(tg.name)}</span><span class="check">${ICON.check}</span></button>`).join('')}` : ''}
-  </div>
-  <div class="stamp-dock"><button class="stamper" data-hold aria-label="${h ? `Post ${esc(h.name)}` : 'Pick a habit first'}" ${sh.habitId && !sh.busy ? '' : 'disabled'}>
-    ${BUTTON_WAVE}
-    <span class="stamp-tool" aria-hidden="true"><i class="knob"></i><i class="neck"></i><i class="base"></i></span>
-    <span class="stamp-label">Hold to ${word}</span><span class="stamp-fill" aria-hidden="true"></span>
-  </button></div></div>`;
 }
 
 // Deleting a habit deletes everyone's posts for it, so others' posts protect it. The database enforces this too.
@@ -1014,27 +1056,9 @@ async function maybeAutoJoin() {
   if (err) { if (S.groups.length) toast(err); else ui.setup.error = err; }
 }
 
-// ---------------------------------------------------------------- lock & stamp
-// The open padlock on sign-in closes by itself (CSS) once the form is filled in.
-function lockMark() {
-  return `<svg class="lock-mark" viewBox="0 0 96 112" aria-hidden="true"><path class="shackle" d="M26 54V34a22 22 0 0 1 44 0v20" fill="none" stroke="currentColor" stroke-width="10" stroke-linecap="round"/>
-    <rect x="10" y="50" width="76" height="58" rx="15" fill="currentColor"/><circle class="keyhole" cx="48" cy="74" r="7"/><rect class="keyhole" x="45" y="76" width="6" height="16" rx="3"/></svg>`;
-}
-
-// ---------------------------------------------------------------- engraving
-// Fine linework like the patterns on banknotes. Each habit gets its own ink and rosette.
-const TAU = Math.PI * 2;
-// A closed curve around (c,c): radius R with n lobes of depth d, turned by p.
-function ring(R, n, d, p, steps, c) {
-  let s = '';
-  for (let i = 0; i < steps; i++) {
-    const t = (i / steps) * TAU, r = R * (1 + d * Math.cos(n * t + p));
-    s += (i ? 'L' : 'M') + (c + r * Math.cos(t)).toFixed(1) + ' ' + (c + r * Math.sin(t)).toFixed(1);
-  }
-  return s + 'Z';
-}
-const ROSETTES = [[9, 0.07], [12, 0.05], [6, 0.1], [16, 0.045]]; // the last one is for bad habits
-// Ink (k0-k2, or kb for bad) and rosette for a habit. The first nine good habits in a group all differ.
+// ---------------------------------------------------------------- foil
+// Each habit gets its own foil: a color (k0-k2, or kb for bad) and a pattern. Pictures are made by tools/foil.html.
+// The first nine good habits in a group all differ.
 function inkOf(h) {
   if (!h) return { k: 'k0', r: 0 };
   if (h.type === 'bad') return { k: 'kb', r: 3 };
@@ -1042,62 +1066,40 @@ function inkOf(h) {
   const i = Math.max(0, list.findIndex((x) => x.id === h.id));
   return { k: 'k' + (i % 3), r: (i + Math.floor(i / 3)) % 3 };
 }
-const rosette = (h, cls = '') => { const { k, r } = inkOf(h); return `<svg class="ros ${k} ${cls}" viewBox="0 0 100 100" aria-hidden="true"><use href="#ros${r}"/></svg>`; };
-function waves(w, h, rows, amp) {
-  let out = '';
-  for (let r = 0; r < rows; r++) {
-    let s = '';
-    for (let x = 0; x <= w; x += 4) s += (x ? 'L' : 'M') + x + ' ' + (h * (0.16 + 0.66 * r / rows) + amp * Math.sin(x / 34 + r * 0.34) * Math.cos(x / 97 - r * 0.1) + amp * 0.35 * Math.sin(x / 13 - r * 0.2)).toFixed(1);
-    out += `<path class="k${r % 3}" d="${s}"/>`;
-  }
-  return out;
-}
-const WAVE = `<svg class="wave" viewBox="0 0 440 80" preserveAspectRatio="none" aria-hidden="true">${waves(440, 80, 18, 10)}</svg>`;
-const BUTTON_WAVE = `<svg class="stamp-lines" viewBox="0 0 440 64" preserveAspectRatio="none" aria-hidden="true">${waves(440, 64, 14, 9)}</svg>`;
-const SEAL_OUTER = [...Array(9)].map((_, i) => ring(85, 22, 0.06, (i * TAU) / 9, 264, 100)).join('');
-const SEAL_INNER = [...Array(10)].map((_, i) => ring(30 + i * 1.7, 12, 0.1, i * 0.35, 180, 100)).join('');
-// Rosettes are drawn once and reused; their colors come from the ink class where they're used.
-document.body.insertAdjacentHTML('beforeend', `<svg width="0" height="0" style="position:absolute" aria-hidden="true">${ROSETTES.map(([n, d], i) =>
-  `<symbol id="ros${i}" viewBox="0 0 100 100" overflow="visible"><path d="${ring(46, n, d, 0, 120, 50)}" style="fill:var(--c)"/><path d="${[0, 1, 2, 3].map((q) => ring(37, n, d * 2.1, (q * TAU) / 4, 120, 50)).join('')}" style="fill:none;stroke:var(--bg);stroke-width:1.5;opacity:.75"/><circle cx="50" cy="50" r="25" style="fill:var(--c)"/></symbol>`).join('')}</svg>`);
-
-// The big ink impression: habit around the top, date around the bottom, padlock in the middle.
-function seal(h) {
-  const good = h.type === 'good';
-  const date = new Date().toLocaleDateString(undefined, { day: '2-digit', month: 'short', year: 'numeric' }).toUpperCase();
-  const name = h.name.toUpperCase();
-  const word = good ? 'LOCKED IN' : 'OWNED IT';
-  return `<svg class="seal ${inkOf(h).k}" viewBox="0 0 200 200" aria-hidden="true">
-    <defs><path id="seal-top" d="M39 100a61 61 0 0 1 122 0"/><path id="seal-bot" d="M29 100a71 71 0 0 0 142 0"/></defs>
-    <g fill="currentColor">
-      <path d="${SEAL_OUTER}" fill="none" stroke="currentColor" stroke-width=".9"/>
-      <circle cx="100" cy="100" r="96" fill="none" stroke="currentColor" stroke-width="3"/><circle cx="100" cy="100" r="77" fill="none" stroke="currentColor" stroke-width="1.5"/>
-      <path d="${SEAL_INNER}" fill="none" stroke="currentColor" stroke-width=".8"/><circle cx="100" cy="100" r="27" class="seal-hole"/>
-      <text font-size="${Math.min(14, 260 / name.length).toFixed(1)}"><textPath href="#seal-top" startOffset="50%" text-anchor="middle">${esc(name)}</textPath></text>
-      <text font-size="11"><textPath href="#seal-bot" startOffset="50%" text-anchor="middle">${word}, ${esc(date)}</textPath></text>
-      <path d="M89 97v-8a11 11 0 0 1 22 0v8" fill="none" stroke="currentColor" stroke-width="5.5"/><rect x="82" y="95" width="36" height="26" rx="6"/>
-      <circle cx="100" cy="106" r="3.6" class="seal-hole"/><rect x="98.4" y="107" width="3.2" height="8" rx="1.6" class="seal-hole"/>
-    </g></svg>`;
-}
-
-// Hold the stamp to post. Keyboard and assistive tech press it normally; a tap asks for a second tap.
-const HOLD_MS = 550;
+const rosette = (h, cls = '') => { const { k, r } = inkOf(h); return `<img class="ros ${cls}" src="foil/day-${k}-${r}.webp" alt="">`; };
+const sealMark = () => '<img class="seal-mark" src="foil/seal-k0.webp" alt="">';
+// Hold to bring the press down. Keyboard and assistive tech press it normally; a tap asks for a second tap.
+const HOLD_MS = 700;
 let hold = null, lastTap = 0;
 function endHold(e) {
   if (!hold || (e && e.pointerId !== hold.id)) return;
-  clearTimeout(hold.timer);
   const { el, done } = hold;
+  cancelAnimationFrame(hold.raf);
   hold = null;
-  el.classList.remove('holding');
-  if (done || !e || e.type !== 'pointerup') return;
+  el.style.setProperty('--k', 0);
+  if (done) return;
+  window.Press?.release();
+  if (ui.stale) renderMain();
+  if (!e || e.type !== 'pointerup') return;
   if (Date.now() - lastTap < 2600) { lastTap = 0; actions['post-log'](); } else { lastTap = Date.now(); toast('Hold it down, or tap again'); }
 }
 document.addEventListener('pointerdown', (e) => {
   const el = e.target.closest('[data-hold]');
-  if (!el || el.disabled || e.button || hold) return;
+  if (!el || el.disabled || e.button || hold || window.Press?.busy || ui.log?.busy) return;
   document.activeElement?.blur?.();
-  el.classList.add('holding');
+  const t0 = performance.now();
   hold = { el, id: e.pointerId, done: false };
-  hold.timer = setTimeout(() => { hold.done = true; navigator.vibrate?.(10); endHold(); actions['post-log'](); }, HOLD_MS);
+  const step = () => {
+    if (!hold) return;
+    const k = Math.min(1, (performance.now() - t0) / HOLD_MS);
+    el.style.setProperty('--k', k);
+    window.Press?.lever(k);
+    if (k < 1) { hold.raf = requestAnimationFrame(step); return; }
+    hold.done = true;
+    endHold();
+    actions['post-log']();
+  };
+  hold.raf = requestAnimationFrame(step);
 });
 document.addEventListener('pointerup', endHold);
 document.addEventListener('pointercancel', endHold);
@@ -1107,31 +1109,7 @@ document.addEventListener('click', (e) => { // detail 0 = keyboard or assistive 
   if (el && !el.disabled && e.detail === 0) actions['post-log']();
 });
 
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-// Lift the stamp over the slip while the post is sending; slam it only once the post is saved.
-function raiseStamp() {
-  const sheet = $('.sheet.log'), tool = $('.stamp-tool'), target = $('.target');
-  sheet.classList.add('busy');
-  target.scrollIntoView({ block: 'center' });
-  const a = tool.getBoundingClientRect(), b = target.getBoundingClientRect();
-  tool.style.setProperty('--x', `${b.left + b.width / 2 - (a.left + a.width / 2)}px`);
-  tool.style.setProperty('--y', `${b.top + b.height / 2 - a.bottom + 34}px`);
-  sheet.classList.add('raised');
-  return wait(420);
-}
-async function slamStamp() {
-  const sheet = $('.sheet.log');
-  if (!sheet) return;
-  sheet.classList.add('slam');
-  await wait(130);
-  navigator.vibrate?.(35);
-  sheet.classList.add('hit');
-  await wait(230);
-  sheet.classList.add('lifted');
-  await wait(1000);
-}
-
-// ---------------------------------------------------------------- month of stamps
+// ---------------------------------------------------------------- month of seals
 // Synced data goes back 70 days, which always covers this month and last month in full.
 const fmtLongDate = (t) => new Date(t).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
 function renderCalendar() {
@@ -1139,7 +1117,7 @@ function renderCalendar() {
   const first = new Date(now.getFullYear(), now.getMonth() + ui.monthOffset, 1);
   const n = new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate();
   const day = (i) => new Date(first.getFullYear(), first.getMonth(), i).getTime();
-  const all = logsIn(day(1), day(n + 1), (l) => ui.filter === 'all' || l.habitId === ui.filter);
+  const all = logsIn(day(1), day(n + 1), () => true);
   const wins = all.filter((l) => H(l).type === 'good').length, slips = all.length - wins;
   const cells = [...Array(n)].map((_, k) => {
     const t = day(k + 1), logs = all.filter((l) => startOfDay(l.ts) === t);
@@ -1147,23 +1125,23 @@ function renderCalendar() {
     const good = mine.some((l) => H(l).type === 'good'), bad = mine.some((l) => H(l).type === 'bad');
     const stamp = mine.filter((l) => H(l).type === (good ? 'good' : 'bad')).sort((x, y) => x.ts - y.ts)[0];
     const friends = new Set(logs.filter((l) => l.memberId !== S.meId).map((l) => l.memberId)).size;
-    const cls = [good ? 'good' : bad ? 'bad' : '', good && bad ? 'both' : '', t === today ? 'today' : '', t === ui.dayFilter ? 'sel' : ''].join(' ');
+    const cls = [good ? 'good' : bad ? 'bad' : '', good && bad ? 'both' : '', t === today ? 'today' : ''].join(' ');
     const said = [good && 'you locked in', bad && 'you slipped', friends && `${plural(friends, 'friend')} posted`].filter(Boolean).join(', ') || 'nothing logged';
-    return `<button class="day ${cls}" style="--r:${((k * 47) % 25) - 12}deg" data-action="day" data-t="${t}" ${t > today ? 'disabled' : ''} aria-pressed="${t === ui.dayFilter}" aria-label="${esc(fmtLongDate(t))}: ${said}">
+    return `<button class="day ${cls}" style="--r:${((k * 47) % 25) - 12}deg" data-action="day" data-t="${t}" ${t > today ? 'disabled' : ''} aria-label="${esc(fmtLongDate(t))}: ${said}">
       <span class="ink">${stamp ? rosette(H(stamp)) : ''}<b>${k + 1}</b></span><span class="pals">${'<i></i>'.repeat(Math.min(friends, 5))}</span></button>`;
   }).join('');
   const mon = (o) => `<button class="${ui.monthOffset === o ? 'on' : ''}" data-action="month" data-o="${o}" aria-pressed="${ui.monthOffset === o}">${new Date(now.getFullYear(), now.getMonth() + o, 1).toLocaleDateString(undefined, { month: 'short' })}</button>`;
-  return `${WAVE}<section class="cal" aria-label="Month">
-    <div class="cal-head"><div><h1>${first.toLocaleDateString(undefined, { month: 'long' })}</h1><p>${plural(wins, 'win')}, ${plural(slips, 'slip')}</p></div><div class="months">${mon(-1)}${mon(0)}</div></div>
+  return `<section class="cal" aria-label="Month">
+    <div class="cal-head"><div><h2>${first.toLocaleDateString(undefined, { month: 'long' })}</h2><p>${plural(wins, 'win')}, ${plural(slips, 'slip')}</p></div><div class="months">${mon(-1)}${mon(0)}</div></div>
     <div class="sheet-month">${'MTWTFSS'.split('').map((d) => `<span class="dow" aria-hidden="true">${d}</span>`).join('')}${'<span></span>'.repeat((first.getDay() + 6) % 7)}${cells}</div>
   </section>`;
 }
 
 // ---------------------------------------------------------------- actions
 function captureLogFields() {
-  if (ui.sheet?.kind !== 'log') return;
-  ui.sheet.note = $('#log-note')?.value ?? ui.sheet.note;
-  ui.sheet.amount = $('#log-amount')?.value ?? ui.sheet.amount;
+  if (!ui.log || !$('#log-note') || $('#today')?.dataset.g !== ui.log.gid) return;
+  ui.log.note = $('#log-note').value;
+  ui.log.amount = $('#log-amount').value;
 }
 function captureDraft() {
   if (ui.sheet?.kind !== 'habit') return;
@@ -1173,12 +1151,23 @@ function captureDraft() {
 }
 
 const actions = {
-  tab: (el) => { ui.tab = el.dataset.tab; window.scrollTo(0, 0); render(); },
+  tab: (el) => {
+    ui.tab = el.dataset.tab; ui.dayFilter = null;
+    if (ui.log?.sealed) ui.log = null;
+    window.scrollTo(0, 0); render();
+  },
   filter: (el) => { ui.filter = el.dataset.id; render(); },
   week: (el) => { ui.weekOffset = Math.min(0, ui.weekOffset + Number(el.dataset.d)); render(); },
   'lb-next': () => { ui.lbIndex++; render(); },
   month: (el) => { ui.monthOffset = Number(el.dataset.o); ui.dayFilter = null; render(); },
-  day: (el) => { const t = Number(el.dataset.t); ui.dayFilter = ui.dayFilter === t ? null : t; render(); $(`.day[data-t="${t}"]`)?.focus({ preventScroll: true }); },
+  day: (el) => { ui.dayFilter = Number(el.dataset.t); ui.filter = 'all'; ui.tab = 'feed'; if (ui.log?.sealed) ui.log = null; window.scrollTo(0, 0); render(); },
+  'next-card': () => {
+    if (window.Press?.busy) return;
+    ui.log = newLog();
+    window.Press?.next(cardFor(habitIn(ui.log.gid, ui.log.habitId))).then(mountPress);
+    render();
+  },
+  'see-feed': () => { ui.log = null; ui.tab = 'feed'; ui.filter = 'all'; ui.dayFilter = null; window.scrollTo(0, 0); render(); },
   'clear-day': () => { ui.dayFilter = null; render(); },
   retry: () => { ui.loadError = false; render(); boot(); },
 
@@ -1222,7 +1211,7 @@ const actions = {
     const err = await joinByCode(ui.sheet.code);
     if (!ui.sheet) return;
     if (err) { ui.sheet.busy = false; ui.sheet.error = err; renderSheet(); return; }
-    closeSheet(); ui.tab = 'feed'; render();
+    closeSheet(); ui.tab = 'today'; render();
   },
   'leave-group': async () => {
     const g = G();
@@ -1234,39 +1223,37 @@ const actions = {
     S.groups = S.groups.filter((x) => x.id !== g.id);
     for (const p of photos) await dropPhotoIfUnused(p);
     if (S.groups.length) switchGroup(S.groups[0].id);
-    await save(); ui.tab = 'feed'; render(); toast(`Left ${g.name}`);
+    await save(); ui.tab = 'today'; render(); toast(`Left ${g.name}`);
   },
 
   // logging
-  'open-log': () => {
-    const g = G();
-    const first = g.habits.find((h) => h.type === 'good') || g.habits[0];
-    openSheet({ kind: 'log', habitId: ui.filter !== 'all' ? ui.filter : first?.id, note: '', amount: '', photoBlob: null, photoUrl: null, also: [], busy: false });
-  },
   'pick-habit': (el) => {
     captureLogFields();
-    ui.sheet.habitId = el.dataset.id;
+    if (ui.log.busy) return;
+    ui.log.habitId = el.dataset.id;
     const valid = crossPostTargets(el.dataset.id).map((t) => t.g.id);
-    ui.sheet.also = ui.sheet.also.filter((id) => valid.includes(id));
-    renderSheet();
+    ui.log.also = ui.log.also.filter((id) => valid.includes(id));
+    renderMain();
+    $(`.chip[data-id="${el.dataset.id}"]`)?.focus({ preventScroll: true });
   },
   'toggle-also': (el) => {
-    captureLogFields();
-    const a = ui.sheet.also, id = el.dataset.id;
+    if (ui.log.busy) return;
+    const a = ui.log.also, id = el.dataset.id;
     a.includes(id) ? a.splice(a.indexOf(id), 1) : a.push(id);
-    renderSheet();
+    renderMain();
   },
-  'remove-photo': (el, e) => {
-    e.preventDefault(); captureLogFields();
-    if (ui.sheet.photoUrl) URL.revokeObjectURL(ui.sheet.photoUrl);
-    ui.sheet.photoBlob = null; ui.sheet.photoUrl = null; renderSheet();
+  'remove-photo': () => {
+    if (ui.log.busy) return;
+    if (ui.log.photoUrl) URL.revokeObjectURL(ui.log.photoUrl);
+    ui.log.photoBlob = null; ui.log.photoUrl = null; renderMain();
   },
   'post-log': async () => {
     captureLogFields();
-    const sh = ui.sheet;
-    if (!sh.habitId || sh.busy) return;
+    const sh = ui.log;
+    if (!sh?.habitId || sh.busy || sh.sealed) return;
     sh.busy = true;
-    const raised = raiseStamp();
+    $('#today')?.classList.add('busy');
+    const down = window.Press?.pull();
     const ts = Date.now();
     const targets = [{ g: G(), h: habitIn(G().id, sh.habitId) }, ...crossPostTargets(sh.habitId).filter((t) => sh.also.includes(t.g.id))];
     const newLogs = targets.map(({ g, h }) => {
@@ -1288,18 +1275,22 @@ const actions = {
       }
       must(await sb.from('logs').insert(newLogs.map((l) => ({ id: l.id, group_id: l.groupId, habit_id: l.habitId, user_id: S.meId, ts: new Date(l.ts).toISOString(), note: l.note, amount: l.amount, photo: l.photo }))));
     });
-    if (!ok) { await raised; sh.busy = false; renderSheet(); return; }
+    if (!ok) { await down; await window.Press?.release(); sh.busy = false; render(); return; }
     // A live refresh may already have brought these in.
     S.logs.push(...newLogs.filter((l) => !S.logs.some((x) => x.id === l.id)));
     await save();
-    const h = targets[0].h;
-    await raised;
-    await slamStamp();
+    const { g, h } = targets[0];
+    await down;
+    navigator.vibrate?.(35);
+    if (ui.tab === 'today') window.scrollTo({ top: 0, behavior: 'smooth' });
+    await window.Press?.seal();
     if (sh.photoUrl) URL.revokeObjectURL(sh.photoUrl);
-    closeSheet();
-    ui.tab = 'feed'; ui.filter = 'all'; ui.monthOffset = 0; ui.dayFilter = null;
-    render(); window.scrollTo(0, 0);
-    toast(h.type === 'good' ? `Nice, ${h.name} logged` : 'Logged. Tomorrow’s a new day.');
+    sh.busy = false;
+    sh.sealed = { name: h.name, type: h.type, k: inkOf(h).k, streak: h.type === 'good' ? goodStreak(g.id, S.meId, h.id) : 0 };
+    if (ui.tab !== 'today' && ui.log === sh) ui.log = null;
+    ui.monthOffset = 0; ui.dayFilter = null;
+    render();
+    if (ui.tab !== 'today') toast(`${h.name} sealed`);
   },
 
   prop: async (el) => {
@@ -1332,7 +1323,6 @@ const actions = {
 
   'open-activity': async () => { G().lastSeen = Date.now(); await save(); openSheet({ kind: 'activity' }); renderMain(); },
   'close-sheet': () => {
-    if (ui.sheet?.kind === 'log' && ui.sheet.busy) return;
     if (ui.sheet?.photoUrl) URL.revokeObjectURL(ui.sheet.photoUrl);
     closeSheet();
   },
@@ -1480,7 +1470,7 @@ const actions = {
         await DB.clear('photos');
         for (const [id, dataUrl] of Object.entries(data.photos || {})) await DB.set('photos', id, await (await fetch(dataUrl)).blob());
         S = st; photoUrls.clear();
-        await save(); ui.tab = 'feed'; render(); toast('Backup restored');
+        await save(); ui.tab = 'today'; render(); toast('Backup restored');
       } catch { toast('That file isn’t a Lock-In backup'); }
     };
     input.click();
@@ -1488,7 +1478,7 @@ const actions = {
   reset: async () => {
     if (!confirm('Delete all groups, habits, posts and photos on this device? This can’t be undone.')) return;
     await DB.clear('photos'); await DB.del('kv', STATE_KEY);
-    S = null; photoUrls.clear(); ui.tab = 'feed'; ui.filter = 'all'; render();
+    S = null; ui.log = null; photoUrls.clear(); ui.tab = 'today'; ui.filter = 'all'; render();
   },
 };
 
@@ -1569,15 +1559,15 @@ document.addEventListener('change', async (e) => {
     return;
   }
   if (e.target.id !== 'photo-input') return;
-  const file = e.target.files[0];
-  if (!file) return;
-  captureLogFields();
+  const file = e.target.files[0], sh = ui.log;
+  if (!file || !sh) return;
   try {
     const blob = await compressImage(file);
-    if (ui.sheet?.photoUrl) URL.revokeObjectURL(ui.sheet.photoUrl);
-    ui.sheet.photoBlob = blob;
-    ui.sheet.photoUrl = URL.createObjectURL(blob);
-    renderSheet();
+    if (ui.log !== sh || sh.busy) return;
+    if (sh.photoUrl) URL.revokeObjectURL(sh.photoUrl);
+    sh.photoBlob = blob;
+    sh.photoUrl = URL.createObjectURL(blob);
+    renderMain();
   } catch { toast('Couldn’t read that image'); }
 });
 
@@ -1612,7 +1602,7 @@ async function onSignedOut() {
   if (realtime) { sb.removeChannel(realtime); realtime = null; }
   await DB.del('kv', STATE_KEY).catch(() => {});
   await DB.clear('photos').catch(() => {});
-  photoUrls.clear(); ui.tab = 'feed'; ui.sheet = null;
+  photoUrls.clear(); ui.tab = 'today'; ui.log = null; ui.sheet = null;
   render();
 }
 

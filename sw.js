@@ -1,10 +1,11 @@
 // Service worker: makes the app work offline and installable.
-const VERSION = 'lockin-v13';
+const VERSION = 'lockin-v14';
 const SHELL = [
   './',
   './index.html',
   './styles.css',
   './app.js',
+  './press.js',
   './config.js',
   './manifest.webmanifest',
   './icons/stamp-ice-192.png',
@@ -12,9 +13,28 @@ const SHELL = [
   './icons/stamp-ice-maskable-512.png',
   './icons/stamp-ice-180.png',
 ];
+// Never change once published, so they're served from the cache without asking the network.
+const FIXED = [
+  './vendor/three.min.js',
+  './foil/day-k0-0.webp',
+  './foil/day-k0-1.webp',
+  './foil/day-k0-2.webp',
+  './foil/day-k1-0.webp',
+  './foil/day-k1-1.webp',
+  './foil/day-k1-2.webp',
+  './foil/day-k2-0.webp',
+  './foil/day-k2-1.webp',
+  './foil/day-k2-2.webp',
+  './foil/day-kb-3.webp',
+  './foil/seal-k0.webp',
+  './foil/seal-k1.webp',
+  './foil/seal-k2.webp',
+  './foil/seal-kb.webp',
+  './foil/press.webp',
+];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(VERSION).then((c) => c.addAll([...SHELL, ...FIXED].map((u) => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
@@ -47,6 +67,11 @@ self.addEventListener('fetch', (e) => {
   }
 
   if (url.origin !== location.origin) return;
+
+  if (FIXED.some((u) => new URL(u, self.registration.scope).pathname === url.pathname)) {
+    e.respondWith(caches.match(req).then((hit) => hit || fetch(req)));
+    return;
+  }
 
   // App shell: network first (so updates show up), fall back to cache offline.
   e.respondWith(
