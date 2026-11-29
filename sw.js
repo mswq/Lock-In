@@ -1,5 +1,5 @@
 // Service worker: makes the app work offline and installable.
-const VERSION = 'lockin-v12';
+const VERSION = 'lockin-v13';
 const SHELL = [
   './',
   './index.html',
@@ -57,4 +57,21 @@ self.addEventListener('fetch', (e) => {
       })
       .catch(() => caches.match(req).then((hit) => hit || caches.match('./index.html')))
   );
+});
+
+// Notifications. iPhones require every push to show something.
+self.addEventListener('push', (e) => {
+  let d = {};
+  try { d = e.data?.json() || {}; } catch { /* show the default */ }
+  e.waitUntil(self.registration.showNotification(d.title || 'Lock-In', {
+    body: d.body || '', tag: d.tag, icon: './icons/stamp-ice-192.png', badge: './icons/stamp-ice-192.png',
+  }));
+});
+
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((all) => {
+    const open = all.find((c) => c.url.startsWith(self.registration.scope));
+    return open ? open.focus() : self.clients.openWindow('./');
+  }));
 });

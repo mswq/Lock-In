@@ -314,6 +314,10 @@ form.stage-form:valid .shackle, .stage-form.busy .shackle { transform: none; }
 .activity b { font-weight: 600; }
 .activity small { color: var(--muted); font-size: 13.5px; }
 
+.push-start { margin-top: 20px; }
+.push-time { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 64px; }
+.push-time .field { width: auto; margin: 0; }
+
 /* ---------- Nav ---------- */
 .nav { position: fixed; left: 0; right: 0; bottom: calc(var(--safe-b) + 16px); z-index: 40; pointer-events: none; }
 .nav-inner { width: max-content; margin: 0 auto; display: flex; align-items: center; gap: 2px; padding: 6px; border-radius: 22px; background: rgba(248, 252, 253, .92); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); box-shadow: var(--shadow-l); pointer-events: auto; }

@@ -214,6 +214,67 @@ async function photoBlobFromServer(path, bucket) {
   return data;
 }
 
+// ---------------------------------------------------------------- notifications
+const PUSH_OK = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const INSTALLED = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+const timeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+let push = null; // { key, posts, props, comments, remindAt, on }, or null until the notifications update has run
+
+const deviceSub = async () => (PUSH_OK ? (await navigator.serviceWorker.getRegistration())?.pushManager.getSubscription() : null);
+async function saveSub(sub) {
+  const k = sub.toJSON();
+  must(await sb.rpc('push_subscribe', { p_endpoint: k.endpoint, p_p256dh: k.keys.p256dh, p_auth: k.keys.auth }));
+}
+async function savePushPrefs(p) {
+  const tz = timeZone();
+  must(await sb.rpc('push_save_prefs', { p_posts: p.posts, p_props: p.props, p_comments: p.comments, p_remind_at: p.remindAt || '', p_tz: tz }));
+  lsSet('pushTz', tz);
+}
+async function loadPush() {
+  if (!SYNC || !session) return;
+  const { data, error } = await sb.rpc('push_status').then((r) => r, (e) => ({ error: e }));
+  if (error || !data) return; // not set up yet, or offline
+  const sub = await Promise.resolve(deviceSub()).catch(() => null);
+  if (!session) return;
+  push = { ...data, on: !!sub && Notification.permission === 'granted' };
+  if (push.on) {
+    // Keep the server's copy current: phones renew subscriptions, and people travel.
+    saveSub(sub).catch((e) => console.warn(e));
+    if (lsGet('pushTz') !== timeZone()) savePushPrefs(push).catch((e) => console.warn(e));
+  }
+  if (ui.tab === 'group' && !ui.sheet) renderMain();
+}
+async function stopPush() {
+  const sub = await Promise.resolve(deviceSub()).catch(() => null);
+  if (sub) {
+    await Promise.resolve(sb.rpc('push_unsubscribe', { p_endpoint: sub.endpoint })).catch(() => {});
+    await sub.unsubscribe().catch(() => {});
+  }
+  if (push) push.on = false;
+}
+
+function sheetPush() {
+  const help = (t) => `<p class="note-box">${t}</p>`;
+  const tog = (k, label, on) => `<button type="button" class="toggle ${on ? 'on' : ''}" data-action="push-toggle" data-k="${k}" aria-pressed="${on}"><span>${label}</span><span class="check">${ICON.check}</span></button>`;
+  let body;
+  if (!PUSH_OK) body = help(IOS && !INSTALLED() ? 'On iPhone, add Lock-In to your home screen first: in Safari, tap Share, then Add to Home Screen. Open it from there and come back here.' : 'This browser can’t show notifications. On iPhone you need iOS 16.4 or later.');
+  else if (Notification.permission === 'denied') body = help('Notifications are blocked for Lock-In. Turn them on in your phone’s Settings, under Notifications, then come back.');
+  else if (!push.key) body = help('Notifications are still being set up. Close this and try again in a minute.');
+  else if (!push.on) body = `${help('Hear when friends lock in, and get a nudge when you haven’t. You choose which.')}<button class="btn-primary push-start" data-action="push-on" ${ui.sheet.busy ? 'disabled' : ''}>${ui.sheet.busy ? 'Turning on' : 'Turn on notifications'}</button>`;
+  else body = `
+    ${tog('posts', 'Friends’ posts', push.posts)}${tog('props', 'Props on your posts', push.props)}${tog('comments', 'Comments on your posts', push.comments)}
+    ${tog('remind', 'Daily reminder', !!push.remindAt)}
+    ${push.remindAt ? `<div class="push-time"><label for="push-time">Remind me at</label><input class="field" id="push-time" type="time" value="${esc(push.remindAt)}" required></div>${help('Only if you haven’t locked in a good habit that day.')}` : ''}
+    <button class="btn-secondary btn-danger" data-action="push-off">Turn off on this device</button>`;
+  return `<div class="sheet"><div class="sheet-inner">${sheetHead('Notifications', 'Done')}${body}</div></div>`;
+}
+async function changePush(change) {
+  const before = { ...push };
+  Object.assign(push, change); renderSheet();
+  if (!(await remote(() => savePushPrefs(push)))) { Object.assign(push, before); renderSheet(); }
+}
+
 // ---------------------------------------------------------------- photos
 const photoUrls = new Map();
 async function photoUrl(id, bucket = 'photos') {
@@ -645,6 +706,7 @@ function renderGroup() {
     <div class="section-title"><h2>Settings</h2></div>
     <div>
       ${canAvatar() ? `<button class="list-btn" data-action="edit-pfp"><span>Your picture</span>${avatar(S.meId)}</button>` : ''}
+      ${push ? `<button class="list-btn" data-action="open-push"><span>Notifications</span><span>${push.on ? 'On' : 'Off'}</span></button>` : ''}
       <button class="list-btn" data-action="rename-me"><span>Your name</span><span>${esc(member(S.meId).name)}</span></button>
       ${SYNC ? `
         <div class="list-btn static"><span>Signed in as</span><span>${esc(S.email || session?.user.email || '')}</span></div>
@@ -666,7 +728,7 @@ function renderSheet() {
   const sh = ui.sheet;
   if (!sh || !S) { root.innerHTML = ''; document.body.style.overflow = ''; return; }
   document.body.style.overflow = 'hidden';
-  root.innerHTML = { log: sheetLog, habit: sheetHabit, activity: sheetActivity, groups: sheetGroups, 'new-group': sheetNewGroup, join: sheetJoin, pfp: sheetPfp }[sh.kind](sh);
+  root.innerHTML = { log: sheetLog, habit: sheetHabit, activity: sheetActivity, groups: sheetGroups, 'new-group': sheetNewGroup, join: sheetJoin, pfp: sheetPfp, push: sheetPush }[sh.kind](sh);
   hydratePhotos(root);
 }
 
@@ -1130,6 +1192,7 @@ const actions = {
   'auth-back': () => { ui.auth = { step: 'email', email: ui.auth.email, error: '', busy: false }; render(); },
   'sign-out': async () => {
     if (!confirm('Sign out of Lock-In on this device?')) return;
+    await stopPush(); // so this phone stops getting this person's notifications
     await sb.auth.signOut().catch(() => {});
   },
 
@@ -1329,6 +1392,28 @@ const actions = {
     if (!(await remote(async () => { code = must(await sb.rpc('reset_invite_code', { p_group: g.id })); }))) return;
     g.code = code; await save(); render(); toast('New invite code ready');
   },
+  'open-push': () => { openSheet({ kind: 'push', busy: false }); loadPush().then(() => { if (ui.sheet?.kind === 'push' && !ui.sheet.busy) renderSheet(); }); },
+  'push-on': async () => {
+    const sh = ui.sheet;
+    const asked = Notification.requestPermission(); // must be the first thing after the tap, or iPhones refuse
+    sh.busy = true; renderSheet();
+    try {
+      if ((await asked) === 'granted') {
+        const reg = await navigator.serviceWorker.ready;
+        const key = Uint8Array.from(atob(push.key.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+        const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+        try { await saveSub(sub); await savePushPrefs(push); } catch (e) { await sub.unsubscribe().catch(() => {}); throw e; }
+        push.on = true; toast('Notifications are on');
+      }
+    } catch (e) { console.error(e); toast('Couldn’t turn on notifications. Try again.'); }
+    sh.busy = false;
+    render();
+  },
+  'push-off': async () => { await stopPush(); render(); toast('Notifications are off'); },
+  'push-toggle': (el) => {
+    const k = el.dataset.k;
+    changePush(k === 'remind' ? { remindAt: push.remindAt ? null : '20:00' } : { [k]: !push[k] });
+  },
   'edit-pfp': () => openSheet({ kind: 'pfp', blob: null, url: null, pattern: false, busy: false }),
   'pfp-pattern': async () => setPfpDraft(await drawRosette(), true),
   'pfp-save': async () => {
@@ -1478,6 +1563,7 @@ document.addEventListener('submit', async (e) => {
 });
 
 document.addEventListener('change', async (e) => {
+  if (e.target.id === 'push-time') { if (e.target.value) changePush({ remindAt: e.target.value.slice(0, 5) }); return; }
   if (e.target.id === 'pfp-input' && e.target.files[0]) {
     try { setPfpDraft(await squareImage(e.target.files[0])); } catch { toast('Couldn’t read that image'); }
     return;
@@ -1518,10 +1604,11 @@ async function onSignedIn(s) {
     render();
   }
   await refresh();
+  if (!push) loadPush();
 }
 
 async function onSignedOut() {
-  session = null; S = null;
+  session = null; S = null; push = null;
   if (realtime) { sb.removeChannel(realtime); realtime = null; }
   await DB.del('kv', STATE_KEY).catch(() => {});
   await DB.clear('photos').catch(() => {});
