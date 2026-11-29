@@ -1,0 +1,1285 @@
+/* Lock-In — group habit tracker (installable PWA).
+   Two modes:
+   - Local: no Supabase details in config.js → everything is stored on this device.
+   - Sync:  Supabase details present → sign in with an emailed code, groups and posts are shared live. */
+'use strict';
+
+// ---------------------------------------------------------------- utilities
+const DAY = 864e5;
+const $ = (sel, root = document) => root.querySelector(sel);
+const uid = () => (crypto.randomUUID ? crypto.randomUUID()
+  : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); }));
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const initials = (name) => {
+  const parts = (name || '?').trim().split(/\s+/);
+  return (parts.length > 1 ? parts[0][0] + parts[1][0] : parts[0].slice(0, 2)).toUpperCase();
+};
+const startOfDay = (t) => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
+const addDays = (t, n) => { const d = new Date(t); d.setDate(d.getDate() + n); return d.getTime(); };
+const startOfWeek = (t) => { const d = startOfDay(t); return addDays(d, -((new Date(d).getDay() + 6) % 7)); };
+const dayKey = (t) => { const d = new Date(t); return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`; };
+const fmtDate = (t) => new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const newCode = () => 'LOCK-' + Array.from({ length: 3 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.floor(Math.random() * 32)]).join('');
+const CODE_RE = /^LOCK-[A-Z0-9]{3}$/;
+const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+const lsSet = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch { /* ignore */ } };
+
+function timeAgo(t) {
+  const s = Math.max(0, (Date.now() - t) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  if (s < 7 * 86400) return `${Math.floor(s / 86400)}d ago`;
+  return fmtDate(t);
+}
+
+const ICON = {
+  plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
+  bell: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>',
+  chev: '<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>',
+  left: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>',
+  right: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>',
+  camera: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>',
+  check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>',
+  heart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>',
+  chat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></svg>',
+  users: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+  key: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/></svg>',
+  pencil: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+  mail: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-10 6L2 7"/></svg>',
+};
+
+// ---------------------------------------------------------------- storage (IndexedDB)
+const DB = (() => {
+  let dbp;
+  const open = () => dbp || (dbp = new Promise((res, rej) => {
+    const r = indexedDB.open('lockin', 1);
+    r.onupgradeneeded = () => { r.result.createObjectStore('kv'); r.result.createObjectStore('photos'); };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  }));
+  const tx = async (store, mode, fn) => {
+    const db = await open();
+    return new Promise((res, rej) => {
+      const t = db.transaction(store, mode);
+      const req = fn(t.objectStore(store));
+      t.oncomplete = () => res(req && req.result);
+      t.onerror = () => rej(t.error);
+    });
+  };
+  return {
+    get: (store, key) => tx(store, 'readonly', (s) => s.get(key)),
+    set: (store, key, val) => tx(store, 'readwrite', (s) => s.put(val, key)),
+    del: (store, key) => tx(store, 'readwrite', (s) => s.delete(key)),
+    clear: (store) => tx(store, 'readwrite', (s) => s.clear()),
+  };
+})();
+
+// ---------------------------------------------------------------- sync (Supabase)
+const CFG = window.LOCKIN_CONFIG || {};
+const SYNC = !!(CFG.supabaseUrl && CFG.supabaseAnonKey);
+const STATE_KEY = SYNC ? 'sync-state' : 'state';
+const SUPABASE_JS = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js';
+let sb = null;        // Supabase client
+let session = null;   // signed-in session (sync mode)
+
+let S = null; // app state (in sync mode: a cached copy of what the server has)
+const save = () => DB.set('kv', STATE_KEY, S).catch((e) => console.error(e));
+
+const must = (res) => { if (res.error) throw res.error; return res.data; };
+// Run a server write. Returns false (after telling the person) if it failed; local mode always succeeds.
+async function remote(fn) {
+  if (!SYNC) return true;
+  try { await fn(); return true; } catch (e) {
+    console.error(e);
+    toast(navigator.onLine ? 'That didn’t go through. Try again.' : 'You’re offline. Try again when you’re connected.');
+    return false;
+  }
+}
+
+function loadScript(src) {
+  return new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = src; s.onload = res; s.onerror = () => rej(new Error('Could not load ' + src));
+    document.head.appendChild(s);
+  });
+}
+
+const habitRow = (h, groupId) => ({ id: h.id, group_id: groupId, name: h.name, type: h.type, track: h.track, unit: h.unit || '', goal: h.goal, ask_photo: !!h.askPhoto, leaderboard: !!h.leaderboard });
+
+// Pull everything for the signed-in person's groups and shape it like local state.
+async function remoteLoad() {
+  const me = session.user.id;
+  const memberships = must(await sb.from('group_members').select('group_id').eq('user_id', me));
+  const gids = memberships.map((m) => m.group_id);
+  const myProfile = must(await sb.from('profiles').select('id,name').eq('id', me).maybeSingle());
+  const prev = S && S.meId === me ? S : null;
+  const st = { v: 2, meId: me, email: session.user.email, members: [{ id: me, name: myProfile?.name || '' }], groups: [], logs: [], activeGroupId: prev?.activeGroupId || null };
+  if (!gids.length) return st;
+
+  const since = new Date(Date.now() - 70 * DAY).toISOString();
+  const [groups, allMembers, habits, logs, props, comments] = await Promise.all([
+    sb.from('groups').select('id,name,code').in('id', gids),
+    sb.from('group_members').select('group_id,user_id,joined_at').in('group_id', gids).order('joined_at'),
+    sb.from('habits').select('*').in('group_id', gids).order('created_at'),
+    sb.from('logs').select('*').in('group_id', gids).gte('ts', since).order('ts', { ascending: false }).limit(3000),
+    sb.from('props').select('log_id,user_id').in('group_id', gids).limit(20000),
+    sb.from('comments').select('*').in('group_id', gids).order('created_at').limit(20000),
+  ]).then((rs) => rs.map(must));
+
+  const people = [...new Set(allMembers.map((m) => m.user_id))];
+  const profiles = must(await sb.from('profiles').select('id,name').in('id', people));
+  st.members = people.map((id) => ({ id, name: profiles.find((p) => p.id === id)?.name || (id === me ? myProfile?.name || '' : 'New member') }));
+
+  st.groups = groups.map((g) => ({
+    id: g.id, name: g.name, code: g.code,
+    memberIds: allMembers.filter((m) => m.group_id === g.id).map((m) => m.user_id),
+    habits: habits.filter((h) => h.group_id === g.id).map((h) => ({ id: h.id, name: h.name, type: h.type, track: h.track, unit: h.unit, goal: h.goal, askPhoto: h.ask_photo, leaderboard: h.leaderboard })),
+    lastSeen: prev?.groups.find((x) => x.id === g.id)?.lastSeen ?? Date.now(),
+  })).sort((a, b) => gids.indexOf(a.id) - gids.indexOf(b.id));
+
+  const propsBy = new Map(), commentsBy = new Map();
+  for (const p of props) (propsBy.get(p.log_id) || propsBy.set(p.log_id, []).get(p.log_id)).push(p.user_id);
+  for (const c of comments) (commentsBy.get(c.log_id) || commentsBy.set(c.log_id, []).get(c.log_id)).push({ id: c.id, memberId: c.user_id, text: c.text, ts: Date.parse(c.created_at) });
+  st.logs = logs.map((l) => ({
+    id: l.id, groupId: l.group_id, habitId: l.habit_id, memberId: l.user_id, ts: Date.parse(l.ts),
+    note: l.note, amount: l.amount, photo: l.photo, props: propsBy.get(l.id) || [], comments: commentsBy.get(l.id) || [],
+  }));
+  if (!st.groups.some((g) => g.id === st.activeGroupId)) st.activeGroupId = st.groups[0].id;
+  return st;
+}
+
+let refreshing = null, refreshQueued = false, realtime = null;
+async function refresh() {
+  if (!SYNC || !session) return;
+  if (refreshing) { refreshQueued = true; return refreshing; }
+  refreshing = (async () => {
+    try {
+      S = await remoteLoad();
+      ui.loadError = false;
+      await save();
+    } catch (e) {
+      console.warn('Sync failed', e);
+      if (!S) ui.loadError = true;
+    }
+    ensureRealtime();
+    await maybeAutoJoin();
+    renderMain();
+  })();
+  await refreshing;
+  refreshing = null;
+  if (refreshQueued) { refreshQueued = false; refresh(); }
+}
+
+// Re-render from the server when anything changes, but don't wipe out what someone is typing.
+let refreshTimer = null, deferredRefresh = false;
+function scheduleRefresh() {
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => {
+    if (document.activeElement?.closest('#app form, #app input, #app textarea')) { deferredRefresh = true; return; }
+    refresh();
+  }, 500);
+}
+document.addEventListener('focusout', () => { if (deferredRefresh) { deferredRefresh = false; scheduleRefresh(); } });
+
+function ensureRealtime() {
+  if (!SYNC || !session || realtime) return;
+  realtime = sb.channel('lockin-' + session.user.id)
+    .on('postgres_changes', { event: '*', schema: 'public' }, scheduleRefresh)
+    .subscribe();
+}
+
+async function photoBlobFromServer(path) {
+  const { data, error } = await sb.storage.from('photos').download(path);
+  if (error) return null;
+  DB.set('photos', path, data).catch(() => {});
+  return data;
+}
+
+// ---------------------------------------------------------------- photos
+const photoUrls = new Map();
+async function photoUrl(id) {
+  if (photoUrls.has(id)) return photoUrls.get(id);
+  let blob = await DB.get('photos', id).catch(() => null);
+  if (!blob && SYNC && session && id.includes('/')) blob = await photoBlobFromServer(id);
+  if (!blob) return null;
+  const url = URL.createObjectURL(blob);
+  photoUrls.set(id, url);
+  return url;
+}
+async function dropPhotoIfUnused(photoId) {
+  if (photoId && !S.logs.some((l) => l.photo === photoId)) await DB.del('photos', photoId).catch(() => {});
+}
+
+// ---------------------------------------------------------------- habit templates & seed data (local mode)
+const TEMPLATES = [
+  { key: 'gym', name: 'Gym', type: 'good', track: 'checkin', unit: '', goal: 4, askPhoto: false, leaderboard: true },
+  { key: 'cooked', name: 'Cooked', type: 'good', track: 'checkin', unit: 'meals', goal: 5, askPhoto: true, leaderboard: true },
+  { key: 'read', name: 'Read', type: 'good', track: 'time', unit: 'min', goal: 7, askPhoto: false, leaderboard: true },
+  { key: 'ran', name: 'Ran', type: 'good', track: 'amount', unit: 'km', goal: 3, askPhoto: false, leaderboard: true },
+  { key: 'water', name: 'Drank 2L water', type: 'good', track: 'checkin', unit: '', goal: 7, askPhoto: false, leaderboard: true },
+  { key: 'ateout', name: 'Ate out', type: 'bad', track: 'amount', unit: '$', goal: 2, askPhoto: false, leaderboard: true },
+  { key: 'napped', name: 'Napped', type: 'bad', track: 'time', unit: 'hours', goal: 1, askPhoto: false, leaderboard: false },
+  { key: 'scrolled', name: 'Doomscrolled', type: 'bad', track: 'time', unit: 'min', goal: 3, askPhoto: false, leaderboard: true },
+];
+const STARTER = ['gym', 'cooked', 'read', 'ateout', 'napped'];
+const fromTemplate = (key) => { const { key: k, ...t } = TEMPLATES.find((x) => x.key === key); return { ...t, key: k, id: uid() }; };
+
+function makeGroup(name, habitKeys, memberIds) {
+  return { id: uid(), name, code: newCode(), memberIds, habits: habitKeys.map(fromTemplate), lastSeen: Date.now() };
+}
+
+function newState({ myName, groupName, demo }) {
+  const st = { v: 2, meId: 'me', members: [{ id: 'me', name: myName || 'You' }], groups: [], logs: [], activeGroupId: null };
+  const g = makeGroup(groupName || 'The Lock-In Crew', STARTER, ['me']);
+  st.groups.push(g);
+  st.activeGroupId = g.id;
+  if (demo) seedDemo(st);
+  return st;
+}
+
+function seedDemo(st) {
+  st.members.push({ id: 'maya', name: 'Maya' }, { id: 'dev', name: 'Dev' }, { id: 'jordan', name: 'Jordan' }, { id: 'sam', name: 'Sam' });
+  const crew = st.groups[0];
+  crew.memberIds = ['me', 'maya', 'dev', 'jordan', 'sam'];
+  st.groups.push(makeGroup('Morning Runners', ['ran', 'gym', 'water', 'scrolled'], ['me', 'jordan', 'sam']));
+
+  let seed = 7;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  const notes = {
+    gym: ['Leg day. Stairs are my enemy now.', 'Hit a new PR on bench', '6am session done before work', 'Quick 30 min push day', ''],
+    cooked: ['First time making butter chicken from scratch. Never ordering it again (maybe).', 'Meal-prepped chicken and rice for the week', 'Pasta night', ''],
+    read: ['Finally finished chapter 4', 'Read on the train instead of scrolling', ''],
+    ran: ['Easy 5k along the river', 'Hill repeats. Never again. Until Thursday.', 'Sunrise run, worth it', ''],
+    water: ['', 'Big bottle strategy is working'],
+    ateout: ['Caved at 1am. The streak is dead. Long live the streak.', 'Team lunch, it counts I guess', 'Sushi was worth it', ''],
+    napped: ['Accidental 2 hour nap', ''],
+    scrolled: ['Lost an hour to reels again', ''],
+  };
+  const amountFor = (key) => ({
+    ateout: () => `$${Math.round(12 + rnd() * 30)}`,
+    read: () => `${10 + Math.round(rnd() * 4) * 5} min`,
+    napped: () => (rnd() > 0.5 ? '2 hours' : '1 hour'),
+    ran: () => `${(3 + rnd() * 7).toFixed(1)} km`,
+    scrolled: () => `${20 + Math.round(rnd() * 6) * 10} min`,
+    cooked: () => (rnd() > 0.6 ? `${1 + Math.round(rnd() * 3)} meals` : ''),
+  }[key] || (() => ''))();
+  const odds = { me: 0.5, maya: 0.5, dev: 0.3, jordan: 0.45, sam: 0.35 };
+  const today = startOfDay(Date.now());
+  for (const g of st.groups) {
+    for (let d = 20; d >= 0; d--) {
+      const day = addDays(today, -d);
+      for (const mid of g.memberIds) {
+        for (const h of g.habits) {
+          const p = odds[mid] * (h.type === 'bad' ? 0.35 : 1) * (h.key === 'water' ? 1.4 : 1);
+          if (rnd() > p) continue;
+          let ts = day + (7 + rnd() * 15) * 3600e3;
+          if (ts > Date.now()) ts = Date.now() - rnd() * 3 * 3600e3;
+          if (ts < day) continue;
+          const n = notes[h.key] || [''];
+          const props = g.memberIds.filter((x) => x !== mid && x !== 'me' && rnd() > 0.55);
+          st.logs.push({ id: uid(), groupId: g.id, memberId: mid, habitId: h.id, ts, note: mid === 'me' ? '' : n[Math.floor(rnd() * n.length)], amount: amountFor(h.key), photo: null, props, comments: [] });
+        }
+      }
+    }
+  }
+  const lines = ['Respect', 'Recipe pls', 'Love this', 'We go again tomorrow', 'lol'];
+  for (const g of st.groups) {
+    const recent = st.logs.filter((l) => l.groupId === g.id && l.memberId !== 'me' && l.note).sort((a, b) => b.ts - a.ts).slice(0, 5);
+    recent.forEach((l, i) => {
+      const others = g.memberIds.filter((x) => x !== l.memberId && x !== 'me');
+      l.comments.push({ id: uid(), memberId: others[i % others.length], text: lines[i % lines.length], ts: Math.min(Date.now(), l.ts + 40 * 60e3) });
+    });
+    const mine = st.logs.filter((l) => l.groupId === g.id && l.memberId === 'me').sort((a, b) => b.ts - a.ts)[0];
+    const fan = g.memberIds.find((x) => x !== 'me');
+    if (mine && fan) mine.comments.push({ id: uid(), memberId: fan, text: 'Locked in', ts: Math.min(Date.now(), mine.ts + 20 * 60e3) });
+    g.lastSeen = Date.now() - 6 * 3600e3;
+  }
+}
+
+// Older local saves had a single group; wrap it so nothing is lost.
+function migrate(st) {
+  if (!st || st.v >= 2) return st;
+  const g = { id: uid(), name: st.group.name, code: st.group.code, memberIds: st.members.map((m) => m.id), habits: st.habits, lastSeen: st.lastSeenActivity || Date.now() };
+  return { v: 2, meId: st.meId, members: st.members, groups: [g], activeGroupId: g.id, logs: st.logs.map((l) => ({ ...l, groupId: g.id })) };
+}
+
+// ---------------------------------------------------------------- selectors
+const G = () => S.groups.find((g) => g.id === S.activeGroupId) || S.groups[0];
+const groupById = (id) => S.groups.find((g) => g.id === id);
+const habitIn = (groupId, habitId) => groupById(groupId)?.habits.find((h) => h.id === habitId);
+const H = (l) => habitIn(l.groupId, l.habitId);
+const member = (id) => S.members.find((m) => m.id === id) || { id, name: 'Former member' };
+const memberName = (id) => (id === S.meId ? 'You' : member(id).name || 'New member');
+const groupLogs = (g = G()) => S.logs.filter((l) => l.groupId === g.id && H(l));
+const logsIn = (from, to, filter = () => true, g = G()) => groupLogs(g).filter((l) => l.ts >= from && l.ts < to && filter(l));
+
+function goodStreak(groupId, memberId, habitId, asOf = Date.now()) {
+  const days = new Set(S.logs.filter((l) => l.groupId === groupId && l.memberId === memberId && l.habitId === habitId).map((l) => dayKey(l.ts)));
+  let d = startOfDay(asOf);
+  if (!days.has(dayKey(d))) d = addDays(d, -1);
+  let n = 0;
+  while (days.has(dayKey(d))) { n++; d = addDays(d, -1); }
+  return n;
+}
+function cleanStreak(groupId, memberId, habitId) {
+  const mine = S.logs.filter((l) => l.groupId === groupId && l.memberId === memberId && l.habitId === habitId);
+  if (!mine.length) return null;
+  return Math.round((startOfDay(Date.now()) - startOfDay(Math.max(...mine.map((l) => l.ts)))) / DAY);
+}
+function weekScore(g, from = startOfWeek(Date.now())) {
+  const wk = logsIn(from, addDays(from, 7), () => true, g);
+  const wins = wk.filter((l) => H(l).type === 'good').length;
+  return { wins, slips: wk.length - wins };
+}
+
+// ---------------------------------------------------------------- UI state
+const ui = {
+  tab: 'feed', filter: 'all', openComments: new Set(), weekOffset: 0, lbIndex: 0, sheet: null,
+  auth: { step: 'email', email: '', error: '', busy: false }, setup: { error: '', busy: false }, loadError: false,
+  pendingJoin: null,
+};
+let installPrompt = null;
+
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.remove('show'), 2400);
+}
+
+function switchGroup(id) {
+  if (!groupById(id)) return;
+  S.activeGroupId = id;
+  ui.filter = 'all'; ui.lbIndex = 0; ui.openComments.clear();
+  save();
+}
+
+// ---------------------------------------------------------------- render: main
+function render() { renderMain(); renderSheet(); }
+
+function renderMain() {
+  const app = $('#app');
+  if (SYNC && !sb) { app.innerHTML = renderSplash(ui.loadError ? 'Can’t reach Lock-In. Check your connection.' : ''); return; }
+  if (SYNC && !session) { app.innerHTML = renderSignIn(); return; }
+  if (!S) { app.innerHTML = SYNC ? renderSplash(ui.loadError ? 'Couldn’t load your groups.' : '') : renderOnboarding(); return; }
+  if (SYNC && !member(S.meId).name) { app.innerHTML = renderNameStep(); return; }
+  if (!S.groups.length) { app.innerHTML = renderFirstGroup(); return; }
+  const body = { feed: renderFeed, stats: renderStats, group: renderGroup }[ui.tab]();
+  app.innerHTML = body + renderNav();
+  hydratePhotos(app);
+}
+
+function renderSplash(error) {
+  return `<div class="onboard center">
+    <div class="logo">${ICON.plus}</div>
+    ${error ? `<p class="lead">${esc(error)}</p><button class="btn-primary" data-action="retry">Try again</button>` : '<p class="lead">Loading your groups…</p>'}
+  </div>`;
+}
+
+function renderSignIn() {
+  const a = ui.auth;
+  return `<div class="onboard">
+    <div class="logo">${ICON.plus}</div>
+    <h1>Lock in with your friends.</h1>
+    ${a.step === 'email' ? `
+      <p class="lead">Sign in with your email. We’ll send you a 6-digit code, no password needed.</p>
+      <form id="email-form">
+        <label class="label" for="si-email">Email</label>
+        <input class="field" id="si-email" name="email" type="email" inputmode="email" autocomplete="email" placeholder="you@example.com" value="${esc(a.email)}" required>
+        ${a.error ? `<p class="form-error">${esc(a.error)}</p>` : ''}
+        <button class="btn-primary" type="submit" ${a.busy ? 'disabled' : ''}>${a.busy ? 'Sending…' : 'Send code'}</button>
+      </form>` : `
+      <p class="lead">We sent a code to <b>${esc(a.email)}</b>. Enter it below.</p>
+      <form id="code-form">
+        <label class="label" for="si-code">6-digit code</label>
+        <input class="field code-input" id="si-code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="123456" required>
+        ${a.error ? `<p class="form-error">${esc(a.error)}</p>` : ''}
+        <button class="btn-primary" type="submit" ${a.busy ? 'disabled' : ''}>${a.busy ? 'Checking…' : 'Sign in'}</button>
+        <button class="btn-secondary" type="button" data-action="auth-back">Use a different email</button>
+      </form>`}
+    ${ui.pendingJoin ? `<p class="note-box">After you sign in you’ll join the group with code <b>${esc(ui.pendingJoin)}</b>.</p>` : ''}
+  </div>`;
+}
+
+function renderNameStep() {
+  return `<div class="onboard">
+    <div class="logo">${ICON.plus}</div>
+    <h1>What should friends call you?</h1>
+    <p class="lead">This is the name your groups will see on your posts.</p>
+    <form id="name-form">
+      <label class="label" for="nm">Your name</label>
+      <input class="field" id="nm" name="name" maxlength="24" autocomplete="given-name" placeholder="Alex" required>
+      <button class="btn-primary" type="submit" ${ui.setup.busy ? 'disabled' : ''}>Continue</button>
+    </form>
+  </div>`;
+}
+
+function renderFirstGroup() {
+  const s = ui.setup;
+  return `<div class="onboard">
+    <div class="logo">${ICON.users}</div>
+    <h1>Join your crew.</h1>
+    <p class="lead">Got an invite code from a friend? Enter it here. Or start a new group and invite them.</p>
+    <form id="first-join-form">
+      <label class="label" for="fj-code">Invite code</label>
+      <input class="field code-input" id="fj-code" name="code" maxlength="8" placeholder="LOCK-7Q2" autocomplete="off" autocapitalize="characters" value="${esc(ui.pendingJoin || '')}">
+      ${s.error ? `<p class="form-error">${esc(s.error)}</p>` : ''}
+      <button class="btn-primary" type="submit" ${s.busy ? 'disabled' : ''}>Join group</button>
+    </form>
+    <div class="divider"><span>or</span></div>
+    <form id="first-create-form">
+      <label class="label" for="fc-name">New group name</label>
+      <input class="field" id="fc-name" name="name" maxlength="32" placeholder="The Lock-In Crew" required>
+      <button class="btn-secondary" type="submit" ${s.busy ? 'disabled' : ''}>Create group</button>
+    </form>
+    <button class="link signout-link" data-action="sign-out">Sign out</button>
+  </div>`;
+}
+
+function renderNav() {
+  const b = (tab, label) => `<button class="${ui.tab === tab ? 'on' : ''}" data-action="tab" data-tab="${tab}">${label}</button>`;
+  return `<nav class="nav"><div class="nav-inner">
+    ${b('feed', 'Feed')}
+    <div class="nav-slot"><button class="fab" data-action="open-log" aria-label="Log a habit">${ICON.plus}</button></div>
+    ${b('stats', 'Stats')}
+    ${b('group', 'Group')}
+  </div></nav>`;
+}
+
+function renderOnboarding() {
+  return `<div class="onboard">
+    <div class="logo">${ICON.plus}</div>
+    <h1>Lock in with your friends.</h1>
+    <p class="lead">Log the good habits, own the slips, and see who’s actually locked in this week.</p>
+    <form id="onboard-form">
+      <label class="label" for="ob-name">Your name</label>
+      <input class="field" id="ob-name" name="name" placeholder="Alex" maxlength="24" autocomplete="given-name" required>
+      <label class="label" for="ob-group">Name your first group</label>
+      <input class="field" id="ob-group" name="group" value="The Lock-In Crew" maxlength="32" required>
+      <button class="btn-primary" type="submit">Start tracking</button>
+      <button class="btn-secondary" type="button" data-action="demo">Try it with demo friends</button>
+    </form>
+  </div>`;
+}
+
+function groupSwitcher() {
+  return `<button class="group-switch" data-action="open-groups" aria-label="Switch group">
+    <span>${esc(G().name)}</span>${ICON.chev}</button>`;
+}
+
+function renderFeed() {
+  const g = G();
+  const { wins, slips } = weekScore(g);
+  const posts = groupLogs(g).filter((l) => ui.filter === 'all' || l.habitId === ui.filter).sort((a, b) => b.ts - a.ts).slice(0, 80);
+  const chip = (id, label) => `<button class="chip ${ui.filter === id ? 'on' : ''}" data-action="filter" data-id="${id}">${esc(label)}</button>`;
+  const unread = activityItems().some((a) => a.ts > (g.lastSeen || 0));
+  return `
+    <header class="hero">
+      <div class="hero-top">
+        ${groupSwitcher()}
+        <button class="hero-icon" data-action="open-activity" aria-label="Activity">${ICON.bell}${unread ? '<span class="dot"></span>' : ''}</button>
+      </div>
+      <div class="hero-label">This week</div>
+      <div class="hero-stats">
+        <button class="hero-stat" data-action="tab" data-tab="stats"><b>${wins}</b><span>${wins === 1 ? 'win' : 'wins'}</span></button>
+        <button class="hero-stat" data-action="tab" data-tab="stats"><b>${slips}</b><span>${slips === 1 ? 'slip' : 'slips'}</span></button>
+        <button class="hero-stat" data-action="tab" data-tab="group"><b>${g.memberIds.length}</b><span>${g.memberIds.length === 1 ? 'member' : 'members'}</span></button>
+      </div>
+    </header>
+    ${installPrompt ? `<div class="card install"><div><b>Install Lock-In</b>Add it to your home screen or desktop.</div><button class="btn-small" data-action="install">Install</button></div>` : ''}
+    ${g.memberIds.length === 1 ? `<div class="card install"><div><b>It’s just you so far</b>Share the invite code ${esc(g.code)} to bring friends in.</div><button class="btn-small" data-action="share">Invite</button></div>` : ''}
+    <div class="chips">${chip('all', 'All')}${g.habits.map((h) => chip(h.id, h.name)).join('')}</div>
+    ${posts.length ? posts.map(renderPost).join('') : `<div class="empty"><b>Start the feed</b>Tap + to log your first habit in ${esc(g.name)}.</div>`}
+  `;
+}
+
+function avatar(id, size = '') {
+  const tone = id === S.meId ? 'me' : ['a', 'b', 'c', 'd'][[...String(id)].reduce((n, c) => n + c.charCodeAt(0), 0) % 4];
+  return `<div class="avatar ${size} t-${tone}">${esc(initials(member(id).name || '?'))}</div>`;
+}
+
+function renderPost(l) {
+  const h = H(l);
+  const streak = h.type === 'good' ? goodStreak(l.groupId, l.memberId, h.id, l.ts) : 0;
+  const meta = [timeAgo(l.ts), streak > 1 ? `${streak}-day streak` : ''].filter(Boolean).join(' · ');
+  const propped = l.props.includes(S.meId);
+  const mine = l.memberId === S.meId;
+  const open = ui.openComments.has(l.id);
+  const nc = l.comments.length;
+  return `<article class="card post">
+    <div class="post-head">
+      ${avatar(l.memberId)}
+      <div class="who"><b>${esc(memberName(l.memberId))}</b><small>${meta}</small></div>
+      <span class="tag ${h.type}">${esc(h.name)}</span>
+    </div>
+    ${l.photo ? `<div class="photo"><img data-photo="${esc(l.photo)}" alt="Photo for ${esc(h.name)}"></div>` : ''}
+    ${l.note ? `<p class="note">${esc(l.note)}</p>` : ''}
+    ${l.amount ? `<span class="amount">${esc(l.amount)}</span>` : ''}
+    <div class="post-actions">
+      <button class="act ${propped ? 'on' : ''}" data-action="prop" data-id="${l.id}" ${mine ? 'disabled' : ''} aria-label="Props">${ICON.heart}<span>${l.props.length || (mine ? '0' : 'Props')}</span></button>
+      <button class="act" data-action="toggle-comments" data-id="${l.id}">${ICON.chat}<span>${nc || 'Comment'}</span></button>
+      ${mine ? `<button class="act ghost" data-action="delete-log" data-id="${l.id}">Delete</button>` : ''}
+    </div>
+    ${open ? `<div class="comments">
+      ${l.comments.map((c) => `<div class="comment">${avatar(c.memberId, 'sm')}<div><b>${esc(memberName(c.memberId))}</b> ${esc(c.text)}</div></div>`).join('')}
+      <form class="comment-form" data-log="${l.id}">
+        <input class="field" name="text" placeholder="Add a comment…" maxlength="280" autocomplete="off">
+        <button class="btn-small" type="submit">Post</button>
+      </form>
+    </div>` : ''}
+  </article>`;
+}
+
+function renderStats() {
+  const g = G();
+  const now = Date.now();
+  const ws = addDays(startOfWeek(now), ui.weekOffset * 7);
+  const we = addDays(ws, 7);
+  const mine = (from, to) => logsIn(from, to, (l) => l.memberId === S.meId);
+  const cur = mine(ws, we), prev = mine(addDays(ws, -7), ws);
+  const count = (arr, type) => arr.filter((l) => H(l).type === type).length;
+  const wins = count(cur, 'good'), slips = count(cur, 'bad');
+  const dw = wins - count(prev, 'good'), ds = slips - count(prev, 'bad');
+  const sign = (n) => (n > 0 ? `+${n}` : n < 0 ? `−${-n}` : '±0');
+
+  const days = [...Array(7)].map((_, i) => addDays(ws, i));
+  const todayKey = dayKey(now);
+  const grid = g.habits.map((h) => {
+    const set = new Set(cur.filter((l) => l.habitId === h.id).map((l) => dayKey(l.ts)));
+    const cells = days.map((d) => {
+      const cls = ['cell'];
+      if (set.has(dayKey(d))) cls.push(h.type);
+      if (d > now) cls.push('future');
+      if (dayKey(d) === todayKey) cls.push('today');
+      return `<div class="${cls.join(' ')}" title="${esc(h.name)} · ${fmtDate(d)}"></div>`;
+    }).join('');
+    return `<div class="name">${esc(h.name)}</div>${cells}`;
+  }).join('');
+
+  const streaks = g.habits.map((h) => {
+    if (h.type === 'good') { const n = goodStreak(g.id, S.meId, h.id); return n ? { n, label: h.name, type: 'good' } : null; }
+    const n = cleanStreak(g.id, S.meId, h.id);
+    return n ? { n, label: /^ate /i.test(h.name) ? `No ${h.name.toLowerCase().replace(/^ate /, 'eating ')}` : `Clean from ${h.name.toLowerCase()}`, type: 'bad' } : null;
+  }).filter(Boolean).sort((a, b) => b.n - a.n);
+
+  const lbHabits = g.habits.filter((h) => h.leaderboard);
+  let lb = '';
+  if (lbHabits.length) {
+    const h = lbHabits[ui.lbIndex % lbHabits.length];
+    const rows = g.memberIds.map((id) => ({ id, n: logsIn(ws, we, (l) => l.memberId === id && l.habitId === h.id).length }));
+    rows.sort((a, b) => (h.type === 'good' ? b.n - a.n : a.n - b.n) || memberName(a.id).localeCompare(memberName(b.id)));
+    const max = Math.max(1, ...rows.map((r) => r.n));
+    lb = `<div class="card">
+      <div class="card-head"><h3>Leaderboard · ${esc(h.name)}</h3>
+        ${lbHabits.length > 1 ? '<button class="btn-small light" data-action="lb-next">Change habit</button>' : ''}</div>
+      ${h.type === 'bad' ? '<div class="sub">Fewer is better</div>' : ''}
+      ${rows.map((r, i) => `<div class="lb ${r.id === S.meId ? 'me' : ''}"><span class="rank">${i + 1}</span><span class="nm">${esc(memberName(r.id))}</span>
+        <div class="bar ${h.type}"><i style="width:${(r.n / max) * 100}%"></i></div><span class="val">${r.n}</span></div>`).join('')}
+    </div>`;
+  }
+
+  return `
+    <header class="hero">
+      <div class="hero-top">${groupSwitcher()}</div>
+      <div class="hero-label row">
+        <span>${ui.weekOffset === 0 ? 'Your week' : ui.weekOffset === -1 ? 'Your last week' : 'Your week'}</span>
+        <div class="week-nav">
+          <button data-action="week" data-d="-1" aria-label="Previous week">${ICON.left}</button>
+          <span>${fmtDate(ws)} – ${fmtDate(addDays(we, -1))}</span>
+          <button data-action="week" data-d="1" aria-label="Next week" ${ui.weekOffset >= 0 ? 'disabled' : ''}>${ICON.right}</button>
+        </div>
+      </div>
+      <div class="hero-stats two">
+        <div class="hero-stat"><b>${wins}</b><span>${wins === 1 ? 'win' : 'wins'} · ${sign(dw)} vs last week</span></div>
+        <div class="hero-stat"><b>${slips}</b><span>${slips === 1 ? 'slip' : 'slips'} · ${sign(ds)} vs last week</span></div>
+      </div>
+    </header>
+    <div class="card">
+      <div class="hgrid"><h3>Habit grid</h3>${'MTWTFSS'.split('').map((d) => `<div class="dow">${d}</div>`).join('')}${grid}</div>
+    </div>
+    ${ui.weekOffset === 0 ? `<div class="card"><h3>Streaks</h3>${streaks.length
+      ? `<div class="grid2">${streaks.slice(0, 4).map((s) => `<div class="streak ${s.type}"><b>${plural(s.n, 'day')}</b><small>${esc(s.label)}</small></div>`).join('')}</div>`
+      : '<div class="sub">Log a habit two days in a row to start a streak.</div>'}</div>` : ''}
+    ${lb}
+  `;
+}
+
+function habitSubtitle(h) {
+  const track = h.track === 'checkin' ? (h.askPhoto ? 'Photo encouraged' : 'Check-in')
+    : h.track === 'amount' ? `Amount${h.unit ? ` in ${h.unit}` : ''}`
+    : ({ min: 'Minutes', mins: 'Minutes', minutes: 'Minutes', hours: 'Hours', hrs: 'Hours', h: 'Hours' }[(h.unit || 'min').toLowerCase()] || `Time in ${h.unit}`);
+  return `${track} · ${h.type === 'good' ? 'goal' : 'limit'} ${h.goal}× a week`;
+}
+
+function renderGroup() {
+  const g = G();
+  const canLeave = SYNC || S.groups.length > 1;
+  return `
+    <header class="hero">
+      <div class="hero-top">${groupSwitcher()}<button class="hero-icon" data-action="rename-group" aria-label="Rename group">${ICON.pencil}</button></div>
+      <div class="hero-label">Invite code</div>
+      <div class="invite"><span class="code">${esc(g.code)}</span><button class="btn-small white" data-action="share">Share invite</button></div>
+    </header>
+    <div class="section-title"><h2>Members · ${g.memberIds.length}</h2></div>
+    <div class="members">${g.memberIds.map((id) => `<div class="member">${avatar(id, 'lg')}${esc(memberName(id))}</div>`).join('')}
+      <button class="member" data-action="share"><div class="avatar lg add">${ICON.plus}</div>Invite</button></div>
+    <div class="section-title"><h2>Habits we track</h2><button class="link" data-action="new-habit">+ New habit</button></div>
+    ${g.habits.map((h) => `<button class="card habit-row" data-action="edit-habit" data-id="${h.id}">
+      <span class="bullet ${h.type}"></span>
+      <span class="info"><b>${esc(h.name)}</b><small>${esc(habitSubtitle(h))}</small></span>
+      <span class="tag soft ${h.type}">${h.type === 'good' ? 'Good' : 'Bad'}</span>
+    </button>`).join('') || '<div class="empty">Add the first habit for this group.</div>'}
+    ${canLeave ? `<button class="btn-secondary btn-danger" data-action="leave-group">Leave ${esc(g.name)}</button>` : ''}
+    <div class="section-title"><h2>Settings</h2></div>
+    <div class="card list-card">
+      <button class="list-btn" data-action="rename-me"><span>Your name</span><span>${esc(member(S.meId).name)}</span></button>
+      ${SYNC ? `
+        <div class="list-btn static"><span>Signed in as</span><span>${esc(S.email || session?.user.email || '')}</span></div>
+        <button class="list-btn btn-danger" data-action="sign-out"><span>Sign out</span><span></span></button>` : `
+        <button class="list-btn" data-action="export"><span>Back up data</span><span>Download</span></button>
+        <button class="list-btn" data-action="import"><span>Restore from backup</span><span>Choose file</span></button>
+        <button class="list-btn btn-danger" data-action="reset"><span>Reset everything</span><span></span></button>`}
+    </div>
+    <p class="note-box">${SYNC ? 'Your groups sync live across your devices and with your friends.' : 'Your groups and posts are stored on this device only. Use “Back up data” to move them to another device.'}</p>
+  `;
+}
+
+// ---------------------------------------------------------------- sheets
+function openSheet(sheet) { ui.sheet = sheet; renderSheet(); }
+function closeSheet() { ui.sheet = null; renderSheet(); }
+
+function renderSheet() {
+  const root = $('#sheet-root');
+  const sh = ui.sheet;
+  if (!sh || !S) { root.innerHTML = ''; document.body.style.overflow = ''; return; }
+  document.body.style.overflow = 'hidden';
+  root.innerHTML = { log: sheetLog, habit: sheetHabit, activity: sheetActivity, groups: sheetGroups, 'new-group': sheetNewGroup, join: sheetJoin }[sh.kind](sh);
+  hydratePhotos(root);
+}
+
+function sheetHead(title, cancel = 'Cancel') {
+  return `<div class="sheet-head"><button class="cancel" data-action="close-sheet">${cancel}</button><h1>${title}</h1><span></span></div>`;
+}
+
+// Other groups that have a habit with the same name, so the post can go there too.
+function crossPostTargets(habitId) {
+  const h = habitIn(G().id, habitId);
+  if (!h) return [];
+  const name = h.name.trim().toLowerCase();
+  return S.groups.filter((g) => g.id !== G().id).map((g) => ({ g, h: g.habits.find((x) => x.name.trim().toLowerCase() === name) })).filter((x) => x.h);
+}
+
+function sheetLog(sh) {
+  const g = G();
+  const group = (type) => g.habits.filter((h) => h.type === type)
+    .map((h) => `<button class="chip ${sh.habitId === h.id ? 'on ' + h.type : ''}" data-action="pick-habit" data-id="${h.id}">${esc(h.name)}</button>`).join('');
+  const h = habitIn(g.id, sh.habitId);
+  const ph = !h ? '' : h.track === 'amount' ? (h.unit === '$' ? '$18' : `3 ${h.unit || ''}`.trim())
+    : h.track === 'time' ? `20 ${h.unit || 'min'}` : h.unit ? `4 ${h.unit}` : '45 min';
+  const goodList = group('good'), badList = group('bad');
+  const targets = sh.habitId ? crossPostTargets(sh.habitId) : [];
+  return `<div class="sheet"><div class="sheet-inner">
+    ${sheetHead('Log a habit')}
+    ${!g.habits.length ? `<div class="empty"><b>No habits yet</b>Add one in the Group tab first.</div>` : ''}
+    ${goodList ? `<div class="label">Good habits</div><div class="chips wrap">${goodList}</div>` : ''}
+    ${badList ? `<div class="label">Bad habits</div><div class="chips wrap">${badList}</div>` : ''}
+    <label class="photo-drop" for="photo-input">
+      ${sh.photoUrl ? `<img src="${sh.photoUrl}" alt="Selected photo"><button class="remove" data-action="remove-photo" type="button">Remove</button>`
+        : `<div style="text-align:center">${ICON.camera}${h && h.askPhoto ? 'Add a photo (encouraged)' : 'Add a photo'}</div>`}
+    </label>
+    <input id="photo-input" type="file" accept="image/*" hidden>
+    <label class="label" for="log-note">What happened?</label>
+    <textarea class="field" id="log-note" maxlength="500" placeholder="Meal-prepped chicken and rice for the week">${esc(sh.note || '')}</textarea>
+    <label class="label" for="log-amount">Amount (optional)</label>
+    <input class="field" id="log-amount" maxlength="40" placeholder="${esc(ph)}" value="${esc(sh.amount || '')}">
+    ${targets.length ? `<div class="label">Also post to</div>
+      ${targets.map(({ g: tg }) => `<button type="button" class="toggle ${sh.also.includes(tg.id) ? 'on' : ''}" data-action="toggle-also" data-id="${tg.id}"><span>${esc(tg.name)}</span><span class="check">${ICON.check}</span></button>`).join('')}` : ''}
+  </div></div>
+  <div class="sheet-foot"><div><button class="btn-primary" data-action="post-log" ${sh.habitId && !sh.busy ? '' : 'disabled'}>${sh.busy ? 'Posting…' : `Post to ${esc(g.name)}${sh.also.length ? ` +${sh.also.length}` : ''}`}</button></div></div>`;
+}
+
+function sheetHabit(sh) {
+  const d = sh.draft;
+  const seg = (v, label) => `<button type="button" class="${d.track === v ? 'on' : ''}" data-action="draft" data-k="track" data-v="${v}">${label}</button>`;
+  const tog = (k, label) => `<button type="button" class="toggle ${d[k] ? 'on' : ''}" data-action="draft-toggle" data-k="${k}"><span>${label}</span><span class="check">${ICON.check}</span></button>`;
+  return `<div class="sheet"><div class="sheet-inner">
+    ${sheetHead(sh.editId ? 'Edit habit' : 'New habit')}
+    <label class="label" for="h-name">Name</label>
+    <input class="field" id="h-name" data-k="name" maxlength="28" placeholder="Drank 2L of water" value="${esc(d.name)}">
+    <div class="label">This is a…</div>
+    <div class="choice">
+      <button type="button" class="good ${d.type === 'good' ? 'on' : ''}" data-action="draft" data-k="type" data-v="good"><b>Good habit</b><small>More is better</small></button>
+      <button type="button" class="bad ${d.type === 'bad' ? 'on' : ''}" data-action="draft" data-k="type" data-v="bad"><b>Bad habit</b><small>Less is better</small></button>
+    </div>
+    <div class="label">Track it as</div>
+    <div class="seg">${seg('checkin', 'Check-in')}${seg('amount', 'Amount')}${seg('time', 'Time')}</div>
+    ${d.track !== 'checkin' ? `<label class="label" for="h-unit">Unit</label>
+      <input class="field" id="h-unit" data-k="unit" maxlength="12" placeholder="${d.track === 'amount' ? '$, meals, km' : 'min or hours'}" value="${esc(d.unit)}">` : ''}
+    <label class="label" for="h-goal">${d.type === 'good' ? 'Weekly goal' : 'Weekly limit'}</label>
+    <div class="inline"><input class="field sm" id="h-goal" data-k="goal" type="number" inputmode="numeric" min="0" max="99" value="${d.goal}"> times a week</div>
+    <div class="label">Posts</div>
+    ${tog('askPhoto', 'Ask for a photo')}
+    ${tog('leaderboard', 'Show on leaderboard')}
+    ${sh.editId ? `<button class="btn-secondary btn-danger" data-action="delete-habit">Delete habit</button>` : ''}
+  </div></div>
+  <div class="sheet-foot"><div><button class="btn-primary" data-action="save-habit">${sh.editId ? 'Save changes' : `Add habit to ${esc(G().name)}`}</button></div></div>`;
+}
+
+function sheetGroups() {
+  return `<div class="overlay" data-action="close-sheet"></div>
+  <div class="panel" role="dialog" aria-label="Your groups">
+    <div class="panel-grip"></div>
+    <h2>Your groups</h2>
+    ${S.groups.map((g) => {
+      const { wins } = weekScore(g);
+      return `<button class="group-row ${g.id === G().id ? 'on' : ''}" data-action="pick-group" data-id="${g.id}">
+        <span class="group-badge">${esc(initials(g.name))}</span>
+        <span class="info"><b>${esc(g.name)}</b><small>${plural(g.memberIds.length, 'member')} · ${plural(wins, 'win')} this week</small></span>
+        ${g.id === G().id ? `<span class="tick">${ICON.check}</span>` : ''}
+      </button>`;
+    }).join('')}
+    <div class="panel-actions">
+      <button class="btn-secondary" data-action="new-group">${ICON.users}Create group</button>
+      <button class="btn-secondary" data-action="join-group">${ICON.key}Join with code</button>
+    </div>
+  </div>`;
+}
+
+function sheetNewGroup(sh) {
+  return `<div class="sheet"><div class="sheet-inner">
+    ${sheetHead('New group')}
+    <label class="label" for="g-name">Group name</label>
+    <input class="field" id="g-name" maxlength="32" placeholder="Morning Runners" value="${esc(sh.name)}">
+    <div class="label">Start with these habits</div>
+    <div class="chips wrap">${TEMPLATES.map((t) => `<button type="button" class="chip ${sh.picked.includes(t.key) ? 'on ' + t.type : ''}" data-action="pick-template" data-id="${t.key}">${esc(t.name)}</button>`).join('')}</div>
+    <p class="note-box">You can add your own habits later from the Group tab.</p>
+  </div></div>
+  <div class="sheet-foot"><div><button class="btn-primary" data-action="create-group" ${sh.busy ? 'disabled' : ''}>${sh.busy ? 'Creating…' : 'Create group'}</button></div></div>`;
+}
+
+function sheetJoin(sh) {
+  return `<div class="sheet"><div class="sheet-inner">
+    ${sheetHead('Join a group')}
+    <label class="label" for="j-code">Invite code</label>
+    <input class="field code-input" id="j-code" maxlength="8" placeholder="LOCK-7Q2" value="${esc(sh.code)}" autocomplete="off" autocapitalize="characters">
+    ${sh.error ? `<p class="form-error">${esc(sh.error)}</p>` : ''}
+    <p class="note-box">Ask a friend for the code from their Group tab.</p>
+  </div></div>
+  <div class="sheet-foot"><div><button class="btn-primary" data-action="join-submit" ${sh.busy ? 'disabled' : ''}>${sh.busy ? 'Joining…' : 'Join group'}</button></div></div>`;
+}
+
+function activityItems(g = G()) {
+  const items = [];
+  for (const l of groupLogs(g)) {
+    const h = H(l);
+    if (l.memberId === S.meId) {
+      l.comments.filter((c) => c.memberId !== S.meId).forEach((c) => items.push({ ts: c.ts, who: c.memberId, text: `commented on your ${h.name} post: “${c.text}”` }));
+    } else {
+      items.push({ ts: l.ts, who: l.memberId, text: h.type === 'good' ? `logged ${h.name}` : `slipped: ${h.name}` });
+    }
+  }
+  return items.filter((i) => i.ts <= Date.now() + 60e3).sort((a, b) => b.ts - a.ts).slice(0, 40);
+}
+
+function sheetActivity() {
+  const items = activityItems();
+  return `<div class="sheet"><div class="sheet-inner">
+    ${sheetHead('Activity', 'Close')}
+    <div class="sub" style="margin:-8px 0 8px">${esc(G().name)}</div>
+    ${items.length ? items.map((a) => `<div class="activity">${avatar(a.who)}
+      <div><p><b>${esc(memberName(a.who))}</b> ${esc(a.text)}</p><small>${timeAgo(a.ts)}</small></div></div>`).join('')
+      : '<div class="empty"><b>All quiet</b>Activity from your group shows up here.</div>'}
+  </div></div>`;
+}
+
+async function hydratePhotos(root) {
+  for (const img of root.querySelectorAll('img[data-photo]')) {
+    const url = await photoUrl(img.dataset.photo);
+    if (url) img.src = url; else img.closest('.photo')?.remove();
+  }
+}
+
+// ---------------------------------------------------------------- image handling
+async function compressImage(file, max = 1280, quality = 0.82) {
+  const bmp = await createImageBitmap(file).catch(() => null);
+  let w, h, src;
+  if (bmp) { w = bmp.width; h = bmp.height; src = bmp; }
+  else {
+    src = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = URL.createObjectURL(file); });
+    w = src.naturalWidth; h = src.naturalHeight;
+  }
+  const scale = Math.min(1, max / Math.max(w, h));
+  const c = document.createElement('canvas');
+  c.width = Math.round(w * scale); c.height = Math.round(h * scale);
+  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+  return new Promise((res) => c.toBlob(res, 'image/jpeg', quality));
+}
+
+// ---------------------------------------------------------------- joining & creating groups
+// Returns an error message, or '' on success.
+async function joinByCode(rawCode) {
+  const code = rawCode.trim().toUpperCase();
+  if (!CODE_RE.test(code)) return 'Codes look like LOCK-7Q2. Check it and try again.';
+  const already = S.groups.find((g) => g.code === code);
+  if (already) { switchGroup(already.id); toast(`You’re already in ${already.name}`); return ''; }
+  if (!SYNC) return 'Couldn’t find that group. Joining a friend’s group needs online sync, which isn’t set up in this copy of the app.';
+  try {
+    const { data, error } = await sb.rpc('join_group', { p_code: code });
+    if (error) return /invalid code/i.test(error.message) ? 'Couldn’t find a group with that code. Check it and try again.' : 'That didn’t go through. Try again.';
+    await refresh();
+    switchGroup(data.id);
+    toast(`Welcome to ${data.name}`);
+    return '';
+  } catch { return 'You’re offline. Try again when you’re connected.'; }
+}
+
+async function createGroup(name, templateKeys) {
+  const g = makeGroup(name.slice(0, 32), templateKeys, [S.meId]);
+  if (SYNC) {
+    try {
+      const row = must(await sb.rpc('create_group', { p_id: g.id, p_name: g.name, p_habits: g.habits.map((h) => ({ ...h, key: undefined })) }));
+      g.code = row.code;
+    } catch (e) { console.error(e); toast('Couldn’t create the group. Try again.'); return null; }
+  }
+  S.groups.push(g);
+  switchGroup(g.id);
+  await save();
+  return g;
+}
+
+async function maybeAutoJoin() {
+  if (!ui.pendingJoin || !S || !member(S.meId).name) return;
+  const code = ui.pendingJoin;
+  ui.pendingJoin = null; lsSet('pendingJoin', null);
+  const err = await joinByCode(code);
+  if (err) { if (S.groups.length) toast(err); else ui.setup.error = err; }
+}
+
+// ---------------------------------------------------------------- actions
+function captureLogFields() {
+  if (ui.sheet?.kind !== 'log') return;
+  ui.sheet.note = $('#log-note')?.value ?? ui.sheet.note;
+  ui.sheet.amount = $('#log-amount')?.value ?? ui.sheet.amount;
+}
+function captureDraft() {
+  if (ui.sheet?.kind !== 'habit') return;
+  document.querySelectorAll('#sheet-root [data-k]').forEach((el) => {
+    if (el.tagName === 'INPUT') ui.sheet.draft[el.dataset.k] = el.type === 'number' ? Math.max(0, Math.min(99, parseInt(el.value, 10) || 0)) : el.value;
+  });
+}
+
+const actions = {
+  tab: (el) => { ui.tab = el.dataset.tab; window.scrollTo(0, 0); render(); },
+  filter: (el) => { ui.filter = el.dataset.id; render(); },
+  week: (el) => { ui.weekOffset = Math.min(0, ui.weekOffset + Number(el.dataset.d)); render(); },
+  'lb-next': () => { ui.lbIndex++; render(); },
+  retry: () => { ui.loadError = false; render(); boot(); },
+
+  demo: async () => {
+    const name = $('#ob-name')?.value.trim();
+    S = newState({ myName: name || 'You', groupName: $('#ob-group')?.value.trim(), demo: true });
+    await save(); render();
+  },
+
+  // auth (sync mode)
+  'auth-back': () => { ui.auth = { step: 'email', email: ui.auth.email, error: '', busy: false }; render(); },
+  'sign-out': async () => {
+    if (!confirm('Sign out of Lock-In on this device?')) return;
+    await sb.auth.signOut().catch(() => {});
+  },
+
+  // groups
+  'open-groups': () => openSheet({ kind: 'groups' }),
+  'pick-group': (el) => { switchGroup(el.dataset.id); closeSheet(); window.scrollTo(0, 0); render(); },
+  'new-group': () => openSheet({ kind: 'new-group', name: '', picked: ['gym', 'cooked', 'ateout'], busy: false }),
+  'pick-template': (el) => {
+    ui.sheet.name = $('#g-name').value;
+    const k = el.dataset.id, p = ui.sheet.picked;
+    p.includes(k) ? p.splice(p.indexOf(k), 1) : p.push(k);
+    renderSheet();
+  },
+  'create-group': async () => {
+    const name = $('#g-name').value.trim();
+    if (!name) { toast('Give the group a name'); $('#g-name').focus(); return; }
+    ui.sheet.name = name; ui.sheet.busy = true; renderSheet();
+    const g = await createGroup(name, TEMPLATES.map((t) => t.key).filter((k) => ui.sheet.picked.includes(k)));
+    if (!g) { ui.sheet.busy = false; renderSheet(); return; }
+    closeSheet(); ui.tab = 'group'; render();
+    toast(`${g.name} created. Share the code to invite friends`);
+  },
+  'join-group': () => openSheet({ kind: 'join', code: '', error: '', busy: false }),
+  'join-submit': async () => {
+    ui.sheet.code = $('#j-code').value;
+    ui.sheet.busy = true; ui.sheet.error = ''; renderSheet();
+    const err = await joinByCode(ui.sheet.code);
+    if (!ui.sheet) return;
+    if (err) { ui.sheet.busy = false; ui.sheet.error = err; renderSheet(); return; }
+    closeSheet(); ui.tab = 'feed'; render();
+  },
+  'leave-group': async () => {
+    const g = G();
+    if (!SYNC && S.groups.length < 2) return;
+    if (!confirm(SYNC ? `Leave ${g.name}? You can rejoin later with the invite code.` : `Leave ${g.name}? Its habits and posts will be removed from this device.`)) return;
+    if (!(await remote(async () => must(await sb.from('group_members').delete().eq('group_id', g.id).eq('user_id', S.meId))))) return;
+    const photos = S.logs.filter((l) => l.groupId === g.id && l.photo).map((l) => l.photo);
+    S.logs = S.logs.filter((l) => l.groupId !== g.id);
+    S.groups = S.groups.filter((x) => x.id !== g.id);
+    for (const p of photos) await dropPhotoIfUnused(p);
+    if (S.groups.length) switchGroup(S.groups[0].id);
+    await save(); ui.tab = 'feed'; render(); toast(`Left ${g.name}`);
+  },
+
+  // logging
+  'open-log': () => {
+    const g = G();
+    const first = g.habits.find((h) => h.type === 'good') || g.habits[0];
+    openSheet({ kind: 'log', habitId: ui.filter !== 'all' ? ui.filter : first?.id, note: '', amount: '', photoBlob: null, photoUrl: null, also: [], busy: false });
+  },
+  'pick-habit': (el) => {
+    captureLogFields();
+    ui.sheet.habitId = el.dataset.id;
+    const valid = crossPostTargets(el.dataset.id).map((t) => t.g.id);
+    ui.sheet.also = ui.sheet.also.filter((id) => valid.includes(id));
+    renderSheet();
+  },
+  'toggle-also': (el) => {
+    captureLogFields();
+    const a = ui.sheet.also, id = el.dataset.id;
+    a.includes(id) ? a.splice(a.indexOf(id), 1) : a.push(id);
+    renderSheet();
+  },
+  'remove-photo': (el, e) => {
+    e.preventDefault(); captureLogFields();
+    if (ui.sheet.photoUrl) URL.revokeObjectURL(ui.sheet.photoUrl);
+    ui.sheet.photoBlob = null; ui.sheet.photoUrl = null; renderSheet();
+  },
+  'post-log': async () => {
+    captureLogFields();
+    const sh = ui.sheet;
+    if (!sh.habitId || sh.busy) return;
+    sh.busy = true; renderSheet();
+    const ts = Date.now();
+    const targets = [{ g: G(), h: habitIn(G().id, sh.habitId) }, ...crossPostTargets(sh.habitId).filter((t) => sh.also.includes(t.g.id))];
+    const newLogs = targets.map(({ g, h }) => {
+      const id = uid();
+      // Sync: photos are stored per group so only that group's members can open them.
+      const photo = sh.photoBlob ? (SYNC ? `${g.id}/${id}.jpg` : null) : null;
+      return { id, groupId: g.id, habitId: h.id, memberId: S.meId, ts, note: sh.note.trim(), amount: sh.amount.trim(), photo, props: [], comments: [] };
+    });
+    if (sh.photoBlob && !SYNC) {
+      const pid = uid();
+      try { await DB.set('photos', pid, sh.photoBlob); newLogs.forEach((l) => { l.photo = pid; }); } catch { toast('Photo couldn’t be saved'); }
+    }
+    const ok = await remote(async () => {
+      for (const l of newLogs) {
+        if (l.photo) {
+          must(await sb.storage.from('photos').upload(l.photo, sh.photoBlob, { contentType: 'image/jpeg', upsert: false }));
+          DB.set('photos', l.photo, sh.photoBlob).catch(() => {});
+        }
+      }
+      must(await sb.from('logs').insert(newLogs.map((l) => ({ id: l.id, group_id: l.groupId, habit_id: l.habitId, user_id: S.meId, ts: new Date(l.ts).toISOString(), note: l.note, amount: l.amount, photo: l.photo }))));
+    });
+    if (!ok) { sh.busy = false; renderSheet(); return; }
+    S.logs.push(...newLogs);
+    await save();
+    const h = targets[0].h;
+    if (sh.photoUrl) URL.revokeObjectURL(sh.photoUrl);
+    closeSheet();
+    ui.tab = 'feed'; ui.filter = 'all';
+    render(); window.scrollTo(0, 0);
+    toast(h.type === 'good' ? `Nice, ${h.name} logged` : 'Logged. Tomorrow’s a new day.');
+  },
+
+  prop: async (el) => {
+    const l = S.logs.find((x) => x.id === el.dataset.id);
+    if (!l || l.memberId === S.meId) return;
+    const had = l.props.includes(S.meId);
+    const ok = await remote(async () => must(had
+      ? await sb.from('props').delete().eq('log_id', l.id).eq('user_id', S.meId)
+      : await sb.from('props').insert({ log_id: l.id, user_id: S.meId, group_id: l.groupId })));
+    if (!ok) return;
+    had ? l.props.splice(l.props.indexOf(S.meId), 1) : l.props.push(S.meId);
+    await save(); render();
+  },
+  'toggle-comments': (el) => {
+    const id = el.dataset.id;
+    ui.openComments.has(id) ? ui.openComments.delete(id) : ui.openComments.add(id);
+    render();
+    if (ui.openComments.has(id)) $(`form[data-log="${id}"] input`)?.focus();
+  },
+  'delete-log': async (el) => {
+    if (!confirm('Delete this post?')) return;
+    const l = S.logs.find((x) => x.id === el.dataset.id);
+    if (!l) return;
+    if (!(await remote(async () => must(await sb.from('logs').delete().eq('id', l.id))))) return;
+    if (SYNC && l.photo) sb.storage.from('photos').remove([l.photo]).catch(() => {});
+    S.logs = S.logs.filter((x) => x.id !== l.id);
+    await dropPhotoIfUnused(l.photo);
+    await save(); render(); toast('Post deleted');
+  },
+
+  'open-activity': async () => { G().lastSeen = Date.now(); await save(); openSheet({ kind: 'activity' }); renderMain(); },
+  'close-sheet': () => {
+    if (ui.sheet?.photoUrl) URL.revokeObjectURL(ui.sheet.photoUrl);
+    closeSheet();
+  },
+
+  // habits
+  'new-habit': () => openSheet({ kind: 'habit', editId: null, draft: { name: '', type: 'good', track: 'checkin', unit: '', goal: 5, askPhoto: false, leaderboard: true } }),
+  'edit-habit': (el) => { const h = habitIn(G().id, el.dataset.id); openSheet({ kind: 'habit', editId: h.id, draft: { ...h } }); },
+  draft: (el) => {
+    captureDraft();
+    const { k, v } = el.dataset;
+    ui.sheet.draft[k] = v;
+    if (k === 'track' && v === 'time' && !ui.sheet.draft.unit) ui.sheet.draft.unit = 'min';
+    renderSheet();
+  },
+  'draft-toggle': (el) => { captureDraft(); const k = el.dataset.k; ui.sheet.draft[k] = !ui.sheet.draft[k]; renderSheet(); },
+  'save-habit': async () => {
+    captureDraft();
+    const d = ui.sheet.draft, g = G();
+    d.name = d.name.trim();
+    if (!d.name) { toast('Give the habit a name'); $('#h-name')?.focus(); return; }
+    if (d.track === 'checkin') d.unit = '';
+    const editId = ui.sheet.editId;
+    const h = editId ? { ...habitIn(g.id, editId), ...d } : { ...d, id: uid() };
+    const ok = await remote(async () => must(editId
+      ? await sb.from('habits').update(habitRow(h, g.id)).eq('id', editId)
+      : await sb.from('habits').insert(habitRow(h, g.id))));
+    if (!ok) return;
+    if (editId) Object.assign(habitIn(g.id, editId), d); else g.habits.push(h);
+    await save(); closeSheet(); render(); toast('Habit saved');
+  },
+  'delete-habit': async () => {
+    const id = ui.sheet.editId, g = G();
+    const gone = S.logs.filter((l) => l.groupId === g.id && l.habitId === id);
+    if (!confirm(`Delete this habit${gone.length ? ` and its ${plural(gone.length, 'post')}` : ''}${SYNC ? ' for everyone in the group' : ''}?`)) return;
+    if (!(await remote(async () => must(await sb.from('habits').delete().eq('id', id))))) return;
+    g.habits = g.habits.filter((h) => h.id !== id);
+    S.logs = S.logs.filter((l) => !(l.groupId === g.id && l.habitId === id));
+    for (const l of gone) await dropPhotoIfUnused(l.photo);
+    if (ui.filter === id) ui.filter = 'all';
+    await save(); closeSheet(); render(); toast('Habit deleted');
+  },
+
+  // group & settings
+  'rename-group': async () => {
+    const g = G();
+    const n = (prompt('Group name', g.name) || '').trim().slice(0, 32);
+    if (!n || n === g.name) return;
+    if (!(await remote(async () => must(await sb.from('groups').update({ name: n }).eq('id', g.id))))) return;
+    g.name = n; await save(); render();
+  },
+  'rename-me': async () => {
+    const me = member(S.meId);
+    const n = (prompt('Your name', me.name) || '').trim().slice(0, 24);
+    if (!n || n === me.name) return;
+    if (!(await remote(async () => must(await sb.from('profiles').upsert({ id: S.meId, name: n }))))) return;
+    me.name = n; await save(); render();
+  },
+  share: async () => {
+    const g = G();
+    const link = `${location.origin}${location.pathname}?join=${encodeURIComponent(g.code)}`;
+    const text = `Join ${g.name} on Lock-In. Invite code: ${g.code}`;
+    try {
+      if (navigator.share) await navigator.share({ title: 'Lock-In', text, url: link });
+      else { await navigator.clipboard.writeText(`${text}\n${link}`); toast('Invite link copied'); }
+    } catch (e) { if (e.name !== 'AbortError') toast('Couldn’t share'); }
+  },
+  install: async () => {
+    if (!installPrompt) return;
+    installPrompt.prompt();
+    await installPrompt.userChoice.catch(() => {});
+    installPrompt = null; render();
+  },
+  export: async () => {
+    const photos = {};
+    for (const l of S.logs) {
+      if (!l.photo || photos[l.photo]) continue;
+      const blob = await DB.get('photos', l.photo);
+      if (blob) photos[l.photo] = await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(blob); });
+    }
+    const blob = new Blob([JSON.stringify({ app: 'lockin', state: S, photos })], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `lockin-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  },
+  import: () => {
+    const input = document.createElement('input');
+    input.type = 'file'; input.accept = 'application/json,.json';
+    input.onchange = async () => {
+      try {
+        const data = JSON.parse(await input.files[0].text());
+        const st = migrate(data.state);
+        if (data.app !== 'lockin' || !st?.groups) throw new Error('bad file');
+        if (!confirm('Replace all current data with this backup?')) return;
+        await DB.clear('photos');
+        for (const [id, dataUrl] of Object.entries(data.photos || {})) await DB.set('photos', id, await (await fetch(dataUrl)).blob());
+        S = st; photoUrls.clear();
+        await save(); ui.tab = 'feed'; render(); toast('Backup restored');
+      } catch { toast('That file isn’t a Lock-In backup'); }
+    };
+    input.click();
+  },
+  reset: async () => {
+    if (!confirm('Delete all groups, habits, posts and photos on this device? This can’t be undone.')) return;
+    await DB.clear('photos'); await DB.del('kv', STATE_KEY);
+    S = null; photoUrls.clear(); ui.tab = 'feed'; ui.filter = 'all'; render();
+  },
+};
+
+// ---------------------------------------------------------------- forms
+const forms = {
+  'onboard-form': async (f) => {
+    S = newState({ myName: f.name.value.trim(), groupName: f.group.value.trim(), demo: false });
+    await save(); render();
+  },
+  'email-form': async (f) => {
+    const email = f.email.value.trim();
+    ui.auth = { step: 'email', email, error: '', busy: true }; render();
+    const { error } = await sb.auth.signInWithOtp({ email, options: { shouldCreateUser: true } }).catch((e) => ({ error: e }));
+    ui.auth.busy = false;
+    if (error) { ui.auth.error = /rate|seconds/i.test(error.message) ? 'Too many codes requested. Wait a minute and try again.' : 'Couldn’t send the code. Check the email and try again.'; render(); return; }
+    ui.auth.step = 'code'; render();
+    $('#si-code')?.focus();
+  },
+  'code-form': async (f) => {
+    const token = f.code.value.replace(/\s/g, '');
+    ui.auth.busy = true; ui.auth.error = ''; render();
+    const { error } = await sb.auth.verifyOtp({ email: ui.auth.email, token, type: 'email' }).catch((e) => ({ error: e }));
+    ui.auth.busy = false;
+    if (error) { ui.auth.error = 'That code didn’t work. Check it, or go back and send a new one.'; render(); return; }
+    // onAuthStateChange takes it from here.
+  },
+  'name-form': async (f) => {
+    const name = f.name.value.trim().slice(0, 24);
+    if (!name) return;
+    ui.setup.busy = true; render();
+    const ok = await remote(async () => must(await sb.from('profiles').upsert({ id: S.meId, name })));
+    ui.setup.busy = false;
+    if (ok) { member(S.meId).name = name; await save(); await maybeAutoJoin(); }
+    render();
+  },
+  'first-join-form': async (f) => {
+    ui.setup = { error: '', busy: true }; renderMain();
+    const err = await joinByCode(f.code.value);
+    ui.setup = { error: err, busy: false }; render();
+  },
+  'first-create-form': async (f) => {
+    ui.setup = { error: '', busy: true }; renderMain();
+    const g = await createGroup(f.name.value.trim(), STARTER);
+    ui.setup = { error: '', busy: false };
+    if (g) { ui.tab = 'group'; toast(`${g.name} created. Share the code to invite friends`); }
+    render();
+  },
+};
+
+// ---------------------------------------------------------------- events
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-action]');
+  if (!el || el.disabled) return;
+  const fn = actions[el.dataset.action];
+  if (fn) fn(el, e);
+});
+
+document.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  if (forms[f.id]) return forms[f.id](f);
+  if (f.matches('.comment-form')) {
+    const text = f.text.value.trim();
+    if (!text) return;
+    const l = S.logs.find((x) => x.id === f.dataset.log);
+    const c = { id: uid(), memberId: S.meId, text, ts: Date.now() };
+    if (!(await remote(async () => must(await sb.from('comments').insert({ id: c.id, log_id: l.id, group_id: l.groupId, user_id: S.meId, text }))))) return;
+    l.comments.push(c);
+    await save(); render();
+    $(`form[data-log="${l.id}"] input`)?.focus();
+  }
+});
+
+document.addEventListener('change', async (e) => {
+  if (e.target.id !== 'photo-input') return;
+  const file = e.target.files[0];
+  if (!file) return;
+  captureLogFields();
+  try {
+    const blob = await compressImage(file);
+    if (ui.sheet?.photoUrl) URL.revokeObjectURL(ui.sheet.photoUrl);
+    ui.sheet.photoBlob = blob;
+    ui.sheet.photoUrl = URL.createObjectURL(blob);
+    renderSheet();
+  } catch { toast('Couldn’t read that image'); }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && ui.sheet) actions['close-sheet']();
+  if (e.key === 'Enter' && ui.sheet?.kind === 'join' && e.target.id === 'j-code') actions['join-submit']();
+});
+
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installPrompt = e; if (S) renderMain(); });
+window.addEventListener('appinstalled', () => { installPrompt = null; toast('Installed'); if (S) renderMain(); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && SYNC && session) scheduleRefresh(); });
+window.addEventListener('online', () => { if (SYNC && session) scheduleRefresh(); });
+
+setInterval(() => { if (S && !ui.sheet && ui.tab === 'feed' && !document.activeElement?.closest('form')) renderMain(); }, 60e3);
+
+// ---------------------------------------------------------------- boot
+async function onSignedIn(s) {
+  const changedUser = !session || session.user.id !== s.user.id;
+  session = s;
+  if (changedUser) {
+    const cached = await DB.get('kv', STATE_KEY).catch(() => null);
+    S = cached && cached.meId === s.user.id ? cached : null;
+    ui.auth = { step: 'email', email: '', error: '', busy: false };
+    render();
+  }
+  await refresh();
+}
+
+async function onSignedOut() {
+  session = null; S = null;
+  if (realtime) { sb.removeChannel(realtime); realtime = null; }
+  await DB.del('kv', STATE_KEY).catch(() => {});
+  await DB.clear('photos').catch(() => {});
+  photoUrls.clear(); ui.tab = 'feed'; ui.sheet = null;
+  render();
+}
+
+async function boot() {
+  // Invite links look like …/?join=LOCK-7Q2
+  const join = new URLSearchParams(location.search).get('join');
+  if (join) { ui.pendingJoin = join.toUpperCase(); lsSet('pendingJoin', ui.pendingJoin); history.replaceState(null, '', location.pathname); }
+  else ui.pendingJoin = lsGet('pendingJoin');
+
+  if (!SYNC) {
+    try { const raw = await DB.get('kv', STATE_KEY); S = migrate(raw) || null; if (S && raw && raw.v !== S.v) await save(); } catch (e) { console.error(e); }
+    render();
+    if (S && ui.pendingJoin) { const code = ui.pendingJoin; ui.pendingJoin = null; lsSet('pendingJoin', null); openSheet({ kind: 'join', code, error: '', busy: false }); }
+    return;
+  }
+
+  render(); // splash while the sync library loads
+  try {
+    if (!window.supabase) await loadScript(SUPABASE_JS);
+    sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseAnonKey, { auth: { persistSession: true, autoRefreshToken: true } });
+  } catch (e) {
+    console.error(e); ui.loadError = true; render(); return;
+  }
+  sb.auth.onAuthStateChange((event, s) => {
+    if (s && (event === 'SIGNED_IN' || event === 'INITIAL_SESSION')) setTimeout(() => onSignedIn(s));
+    else if (s) session = s;
+    else if (event === 'SIGNED_OUT' || (event === 'INITIAL_SESSION' && !s)) setTimeout(() => (session ? onSignedOut() : render()));
+  });
+}
+
+boot();
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  navigator.serviceWorker.register('sw.js').catch((e) => console.warn('SW registration failed', e));
+}
+if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
