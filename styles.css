@@ -97,6 +97,15 @@ h1.big, .cal-head h1 { font-size: 38px; font-weight: 500; letter-spacing: -.045e
 
 /* ---------- Avatars ---------- */
 .avatar { width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; font-weight: 500; font-size: 13px; flex: none; background: var(--sunk); color: var(--ink); }
+.avatar { position: relative; overflow: hidden; }
+.avatar img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.avatar img:not([src]) { display: none; }
+.avatar.sm { width: 28px; height: 28px; font-size: 11px; align-self: center; }
+.avatar.xl { width: 168px; height: 168px; font-size: 48px; }
+.pfp-view { display: grid; place-items: center; margin: 20px 0 32px; }
+.pfp-view > img { width: 168px; height: 168px; border-radius: 50%; object-fit: cover; }
+.pfp-pick { display: flex; align-items: center; justify-content: center; cursor: pointer; }
+.sheet-inner:has(#pfp-input:focus-visible) .pfp-pick { outline: 2px solid var(--ink); outline-offset: 2px; }
 .avatar.lg { width: 54px; height: 54px; font-size: 15px; }
 .avatar.t-me { background: var(--ink); color: #fff; }
 .avatar.add { background: none; border: 1.5px dashed #a9b0b2; }

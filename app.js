@@ -118,7 +118,7 @@ async function fetchAll(query) {
 }
 
 // The fields people can edit. A new habit also needs its id and group.
-const habitFields = (h) => ({ name: h.name, type: h.type, track: h.track, unit: h.unit || '', goal: h.goal, ask_photo: !!h.askPhoto, leaderboard: !!h.leaderboard });
+const habitFields = (h) => ({ name: h.name, type: h.type, track: h.track, unit: h.unit || '', ask_photo: !!h.askPhoto, leaderboard: !!h.leaderboard });
 const habitRow = (h, groupId) => ({ id: h.id, group_id: groupId, ...habitFields(h) });
 
 // Pull everything for the signed-in person's groups and shape it like local state.
@@ -126,9 +126,9 @@ async function remoteLoad() {
   const me = session.user.id;
   const memberships = must(await sb.from('group_members').select('group_id').eq('user_id', me));
   const gids = memberships.map((m) => m.group_id);
-  const myProfile = must(await sb.from('profiles').select('id,name').eq('id', me).maybeSingle());
+  const myProfile = must(await sb.from('profiles').select('*').eq('id', me).maybeSingle());
   const prev = S && S.meId === me ? S : null;
-  const st = { v: 2, meId: me, email: session.user.email, members: [{ id: me, name: myProfile?.name || '' }], groups: [], logs: [], activeGroupId: prev?.activeGroupId || null };
+  const st = { v: 2, meId: me, email: session.user.email, canAvatar: !!myProfile && 'avatar' in myProfile, members: [{ id: me, name: myProfile?.name || '', avatar: myProfile?.avatar || '' }], groups: [], logs: [], activeGroupId: prev?.activeGroupId || null };
   if (!gids.length) return st;
 
   const since = new Date(Date.now() - 70 * DAY).toISOString();
@@ -143,13 +143,16 @@ async function remoteLoad() {
   ]);
 
   const people = [...new Set(allMembers.map((m) => m.user_id))];
-  const profiles = must(await sb.from('profiles').select('id,name').in('id', people));
-  st.members = people.map((id) => ({ id, name: profiles.find((p) => p.id === id)?.name || (id === me ? myProfile?.name || '' : 'New member') }));
+  const profiles = must(await sb.from('profiles').select('*').in('id', people));
+  st.members = people.map((id) => {
+    const p = profiles.find((x) => x.id === id) || (id === me ? myProfile : null);
+    return { id, name: p?.name || (id === me ? '' : 'New member'), avatar: p?.avatar || '' };
+  });
 
   st.groups = groups.map((g) => ({
     id: g.id, name: g.name, code: g.code, createdBy: g.created_by,
     memberIds: allMembers.filter((m) => m.group_id === g.id).map((m) => m.user_id),
-    habits: habits.filter((h) => h.group_id === g.id).map((h) => ({ id: h.id, name: h.name, type: h.type, track: h.track, unit: h.unit, goal: h.goal, askPhoto: h.ask_photo, leaderboard: h.leaderboard })),
+    habits: habits.filter((h) => h.group_id === g.id).map((h) => ({ id: h.id, name: h.name, type: h.type, track: h.track, unit: h.unit, askPhoto: h.ask_photo, leaderboard: h.leaderboard })),
     lastSeen: prev?.groups.find((x) => x.id === g.id)?.lastSeen ?? Date.now(),
   })).sort((a, b) => gids.indexOf(a.id) - gids.indexOf(b.id));
 
@@ -204,8 +207,8 @@ function ensureRealtime() {
     .subscribe();
 }
 
-async function photoBlobFromServer(path) {
-  const { data, error } = await sb.storage.from('photos').download(path);
+async function photoBlobFromServer(path, bucket) {
+  const { data, error } = await sb.storage.from(bucket).download(path);
   if (error) return null;
   DB.set('photos', path, data).catch(() => {});
   return data;
@@ -213,10 +216,10 @@ async function photoBlobFromServer(path) {
 
 // ---------------------------------------------------------------- photos
 const photoUrls = new Map();
-async function photoUrl(id) {
+async function photoUrl(id, bucket = 'photos') {
   if (photoUrls.has(id)) return photoUrls.get(id);
   let blob = await DB.get('photos', id).catch(() => null);
-  if (!blob && SYNC && session && id.includes('/')) blob = await photoBlobFromServer(id);
+  if (!blob && SYNC && session && id.includes('/')) blob = await photoBlobFromServer(id, bucket);
   if (!blob) return null;
   const url = URL.createObjectURL(blob);
   photoUrls.set(id, url);
@@ -228,14 +231,14 @@ async function dropPhotoIfUnused(photoId) {
 
 // ---------------------------------------------------------------- habit templates & seed data (local mode)
 const TEMPLATES = [
-  { key: 'gym', name: 'Gym', type: 'good', track: 'checkin', unit: '', goal: 4, askPhoto: false, leaderboard: true },
-  { key: 'cooked', name: 'Cooked', type: 'good', track: 'checkin', unit: 'meals', goal: 5, askPhoto: true, leaderboard: true },
-  { key: 'read', name: 'Read', type: 'good', track: 'time', unit: 'min', goal: 7, askPhoto: false, leaderboard: true },
-  { key: 'ran', name: 'Ran', type: 'good', track: 'amount', unit: 'km', goal: 3, askPhoto: false, leaderboard: true },
-  { key: 'water', name: 'Drank 2L water', type: 'good', track: 'checkin', unit: '', goal: 7, askPhoto: false, leaderboard: true },
-  { key: 'ateout', name: 'Ate out', type: 'bad', track: 'amount', unit: '$', goal: 2, askPhoto: false, leaderboard: true },
-  { key: 'napped', name: 'Napped', type: 'bad', track: 'time', unit: 'hours', goal: 1, askPhoto: false, leaderboard: false },
-  { key: 'scrolled', name: 'Doomscrolled', type: 'bad', track: 'time', unit: 'min', goal: 3, askPhoto: false, leaderboard: true },
+  { key: 'gym', name: 'Gym', type: 'good', track: 'checkin', unit: '', askPhoto: false, leaderboard: true },
+  { key: 'cooked', name: 'Cooked', type: 'good', track: 'checkin', unit: 'meals', askPhoto: true, leaderboard: true },
+  { key: 'read', name: 'Read', type: 'good', track: 'time', unit: 'min', askPhoto: false, leaderboard: true },
+  { key: 'ran', name: 'Ran', type: 'good', track: 'amount', unit: 'km', askPhoto: false, leaderboard: true },
+  { key: 'water', name: 'Drank 2L water', type: 'good', track: 'checkin', unit: '', askPhoto: false, leaderboard: true },
+  { key: 'ateout', name: 'Ate out', type: 'bad', track: 'amount', unit: '$', askPhoto: false, leaderboard: true },
+  { key: 'napped', name: 'Napped', type: 'bad', track: 'time', unit: 'hours', askPhoto: false, leaderboard: false },
+  { key: 'scrolled', name: 'Doomscrolled', type: 'bad', track: 'time', unit: 'min', askPhoto: false, leaderboard: true },
 ];
 const STARTER = ['gym', 'cooked', 'read', 'ateout', 'napped'];
 const fromTemplate = (key) => { const { key: k, ...t } = TEMPLATES.find((x) => x.key === key); return { ...t, key: k, id: uid() }; };
@@ -503,7 +506,9 @@ function renderFeed() {
 
 function avatar(id, size = '') {
   const tone = id === S.meId ? 'me' : ['a', 'b', 'c', 'd'][[...String(id)].reduce((n, c) => n + c.charCodeAt(0), 0) % 4];
-  return `<div class="avatar ${size} t-${tone}">${esc(initials(member(id).name || '?'))}</div>`;
+  const m = member(id);
+  const url = m.avatar && photoUrls.get(m.avatar);
+  return `<div class="avatar ${size} t-${tone}">${esc(initials(m.name || '?'))}${m.avatar ? `<img data-avatar="${esc(m.avatar)}" ${url ? `src="${url}"` : ''} alt="">` : ''}</div>`;
 }
 
 function renderPost(l) {
@@ -516,7 +521,7 @@ function renderPost(l) {
   const nc = l.comments.length;
   return `<article class="post ${h.type}">
     <div class="post-head">
-      <b>${esc(memberName(l.memberId))}</b><span class="habit ${h.type}">${esc(h.name)}</span>
+      ${avatar(l.memberId, 'sm')}<b>${esc(memberName(l.memberId))}</b><span class="habit ${h.type}">${esc(h.name)}</span>
       <time>${timeAgo(l.ts)}</time>
     </div>
     ${l.photo ? `<div class="photo"><img data-photo="${esc(l.photo)}" alt="Photo for ${esc(h.name)}"></div>` : ''}
@@ -608,10 +613,9 @@ function renderStats() {
 }
 
 function habitSubtitle(h) {
-  const track = h.track === 'checkin' ? (h.askPhoto ? 'Photo encouraged' : 'Check-in')
+  return h.track === 'checkin' ? (h.askPhoto ? 'Photo encouraged' : 'Check-in')
     : h.track === 'amount' ? `Amount${h.unit ? ` in ${h.unit}` : ''}`
     : ({ min: 'Minutes', mins: 'Minutes', minutes: 'Minutes', hours: 'Hours', hrs: 'Hours', h: 'Hours' }[(h.unit || 'min').toLowerCase()] || `Time in ${h.unit}`);
-  return `${track} · ${h.type === 'good' ? 'goal' : 'limit'} ${h.goal}× a week`;
 }
 
 function renderGroup() {
@@ -624,7 +628,9 @@ function renderGroup() {
       <button class="btn-small" data-action="share">Share</button></div>
     ${SYNC && g.createdBy === S.meId ? '<button class="link reset-code" data-action="reset-code">Get a new code</button>' : ''}
     <div class="section-title"><h2>${plural(g.memberIds.length, 'member')}</h2></div>
-    <div class="members">${g.memberIds.map((id) => `<div class="member">${avatar(id, 'lg')}${esc(memberName(id))}</div>`).join('')}
+    <div class="members">${g.memberIds.map((id) => id === S.meId && canAvatar()
+      ? `<button class="member" data-action="edit-pfp" aria-label="Change your picture">${avatar(id, 'lg')}${esc(memberName(id))}</button>`
+      : `<div class="member">${avatar(id, 'lg')}${esc(memberName(id))}</div>`).join('')}
       <button class="member" data-action="share"><div class="avatar lg add">${ICON.plus}</div>Invite</button></div>
     <div class="section-title"><h2>Habits we track</h2><button class="link" data-action="new-habit">New habit</button></div>
     ${g.habits.map((h) => `<button class="habit-row" data-action="edit-habit" data-id="${h.id}">
@@ -634,6 +640,7 @@ function renderGroup() {
     ${canLeave ? `<button class="btn-secondary btn-danger" data-action="leave-group">Leave ${esc(g.name)}</button>` : ''}
     <div class="section-title"><h2>Settings</h2></div>
     <div>
+      ${canAvatar() ? `<button class="list-btn" data-action="edit-pfp"><span>Your picture</span>${avatar(S.meId)}</button>` : ''}
       <button class="list-btn" data-action="rename-me"><span>Your name</span><span>${esc(member(S.meId).name)}</span></button>
       ${SYNC ? `
         <div class="list-btn static"><span>Signed in as</span><span>${esc(S.email || session?.user.email || '')}</span></div>
@@ -655,8 +662,45 @@ function renderSheet() {
   const sh = ui.sheet;
   if (!sh || !S) { root.innerHTML = ''; document.body.style.overflow = ''; return; }
   document.body.style.overflow = 'hidden';
-  root.innerHTML = { log: sheetLog, habit: sheetHabit, activity: sheetActivity, groups: sheetGroups, 'new-group': sheetNewGroup, join: sheetJoin }[sh.kind](sh);
+  root.innerHTML = { log: sheetLog, habit: sheetHabit, activity: sheetActivity, groups: sheetGroups, 'new-group': sheetNewGroup, join: sheetJoin, pfp: sheetPfp }[sh.kind](sh);
   hydratePhotos(root);
+}
+
+// Profile pictures need the avatars database update; until it has run, the option stays hidden.
+const canAvatar = () => !SYNC || !!S.canAvatar;
+
+function sheetPfp(sh) {
+  return `<div class="sheet"><div class="sheet-inner">
+    ${sheetHead('Your picture')}
+    <div class="pfp-view">${sh.url ? `<img src="${sh.url}" alt="New picture preview">` : avatar(S.meId, 'xl')}</div>
+    <label class="btn-secondary pfp-pick" for="pfp-input">Choose a photo</label>
+    <input id="pfp-input" type="file" accept="image/*" class="sr">
+    <button class="btn-secondary" data-action="pfp-pattern">${sh.pattern ? 'Draw another' : 'Draw me one'}</button>
+    ${member(S.meId).avatar && !sh.blob ? '<button class="btn-secondary btn-danger" data-action="pfp-remove">Remove picture</button>' : ''}
+  </div></div>
+  <div class="sheet-foot"><div><button class="btn-primary" data-action="pfp-save" ${sh.blob && !sh.busy ? '' : 'disabled'}>${sh.busy ? 'Saving' : 'Save picture'}</button></div></div>`;
+}
+
+function setPfpDraft(blob, pattern = false) {
+  const sh = ui.sheet;
+  if (sh?.kind !== 'pfp' || sh.busy) return;
+  if (sh.url) URL.revokeObjectURL(sh.url);
+  Object.assign(sh, { blob, pattern, url: URL.createObjectURL(blob) });
+  renderSheet();
+}
+
+// Point your profile at a new picture ('' removes it), then clean up the old one.
+async function setAvatar(id) {
+  const old = member(S.meId).avatar;
+  if (!(await remote(async () => must(await sb.from('profiles').update({ avatar: id }).eq('id', S.meId))))) return false;
+  member(S.meId).avatar = id;
+  if (old) {
+    if (SYNC) sb.storage.from('avatars').remove([old]).catch(() => {});
+    DB.del('photos', old).catch(() => {});
+    if (photoUrls.has(old)) { URL.revokeObjectURL(photoUrls.get(old)); photoUrls.delete(old); }
+  }
+  await save();
+  return true;
 }
 
 function sheetHead(title, cancel = 'Cancel') {
@@ -725,8 +769,6 @@ function sheetHabit(sh) {
     <div class="seg">${seg('checkin', 'Check-in')}${seg('amount', 'Amount')}${seg('time', 'Time')}</div>
     ${d.track !== 'checkin' ? `<label class="label" for="h-unit">Unit</label>
       <input class="field" id="h-unit" data-k="unit" maxlength="12" placeholder="${d.track === 'amount' ? '$, meals, km' : 'min or hours'}" value="${esc(d.unit)}">` : ''}
-    <label class="label" for="h-goal">${d.type === 'good' ? 'Weekly goal' : 'Weekly limit'}</label>
-    <div class="inline"><input class="field sm" id="h-goal" data-k="goal" type="number" inputmode="numeric" min="0" max="99" value="${d.goal}"> times a week</div>
     <div class="label">Posts</div>
     ${tog('askPhoto', 'Ask for a photo')}
     ${tog('leaderboard', 'Show on leaderboard')}
@@ -807,6 +849,10 @@ async function hydratePhotos(root) {
     const url = await photoUrl(img.dataset.photo);
     if (url) img.src = url; else img.closest('.photo')?.remove();
   }
+  for (const img of root.querySelectorAll('img[data-avatar]:not([src])')) {
+    const url = await photoUrl(img.dataset.avatar, 'avatars');
+    if (url) img.src = url; else img.remove(); // the initials underneath show instead
+  }
 }
 
 // ---------------------------------------------------------------- image handling
@@ -823,6 +869,41 @@ async function compressImage(file, max = 1280, quality = 0.82) {
   c.width = Math.round(w * scale); c.height = Math.round(h * scale);
   c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
   return new Promise((res) => c.toBlob(res, 'image/jpeg', quality));
+}
+
+const toJpeg = (c) => new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('no image'))), 'image/jpeg', 0.86));
+
+// Centre square of a photo, small enough for a profile picture.
+async function squareImage(file, size = 320) {
+  const img = await createImageBitmap(await compressImage(file));
+  const side = Math.min(img.width, img.height);
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  c.getContext('2d').drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, size, size);
+  return toJpeg(c);
+}
+
+// A random engraved rosette, like the fine linework on banknotes.
+function drawRosette(size = 320) {
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const x = c.getContext('2d'), pick = (a) => a[Math.floor(Math.random() * a.length)];
+  const [ground, ...inks] = pick([['#0d3b40', '#9fe3d6', '#f2a7c3'], ['#2c1a3d', '#c9b6f2', '#8fe0e6'], ['#dfece7', '#12565a', '#b4386e'], ['#e7e4f1', '#4a2f80', '#12808a'], ['#12303f', '#a9d7ee', '#f5c27a']]);
+  x.fillStyle = ground; x.fillRect(0, 0, size, size);
+  x.lineWidth = size / 260;
+  const n = 5 + Math.floor(Math.random() * 9), m = n * pick([2, 3]), depth = 0.1 + Math.random() * 0.16;
+  for (let k = 0; k < 26; k++) {
+    const R = size * (0.08 + 0.4 * (k / 25)), ph = k * 0.21;
+    x.strokeStyle = inks[k % 2];
+    x.beginPath();
+    for (let i = 0; i <= 720; i++) {
+      const t = (i / 720) * Math.PI * 2;
+      const r = R * (1 + depth * Math.cos(n * t + ph) + 0.06 * Math.cos(m * t - ph));
+      x.lineTo(size / 2 + r * Math.cos(t), size / 2 + r * Math.sin(t));
+    }
+    x.stroke();
+  }
+  return toJpeg(c);
 }
 
 // ---------------------------------------------------------------- joining & creating groups
@@ -979,7 +1060,7 @@ function captureLogFields() {
 function captureDraft() {
   if (ui.sheet?.kind !== 'habit') return;
   document.querySelectorAll('#sheet-root [data-k]').forEach((el) => {
-    if (el.tagName === 'INPUT') ui.sheet.draft[el.dataset.k] = el.type === 'number' ? Math.max(0, Math.min(99, parseInt(el.value, 10) || 0)) : el.value;
+    if (el.tagName === 'INPUT') ui.sheet.draft[el.dataset.k] = el.value;
   });
 }
 
@@ -1148,7 +1229,7 @@ const actions = {
   },
 
   // habits
-  'new-habit': () => openSheet({ kind: 'habit', editId: null, draft: { name: '', type: 'good', track: 'checkin', unit: '', goal: 5, askPhoto: false, leaderboard: true } }),
+  'new-habit': () => openSheet({ kind: 'habit', editId: null, draft: { name: '', type: 'good', track: 'checkin', unit: '', askPhoto: false, leaderboard: true } }),
   'edit-habit': (el) => { const h = habitIn(G().id, el.dataset.id); openSheet({ kind: 'habit', editId: h.id, draft: { ...h } }); },
   draft: (el) => {
     captureDraft();
@@ -1202,6 +1283,24 @@ const actions = {
     if (!(await remote(async () => { code = must(await sb.rpc('reset_invite_code', { p_group: g.id })); }))) return;
     g.code = code; await save(); render(); toast('New invite code ready');
   },
+  'edit-pfp': () => openSheet({ kind: 'pfp', blob: null, url: null, pattern: false, busy: false }),
+  'pfp-pattern': async () => setPfpDraft(await drawRosette(), true),
+  'pfp-save': async () => {
+    const sh = ui.sheet;
+    sh.busy = true; renderSheet();
+    const id = SYNC ? `${S.meId}/${uid()}.jpg` : uid();
+    let ok = await remote(async () => must(await sb.storage.from('avatars').upload(id, sh.blob, { contentType: 'image/jpeg', cacheControl: '31536000' })));
+    if (ok) {
+      await DB.set('photos', id, sh.blob).catch(() => {});
+      ok = await setAvatar(id);
+      if (!ok) { if (SYNC) sb.storage.from('avatars').remove([id]).catch(() => {}); DB.del('photos', id).catch(() => {}); }
+    }
+    if (!ok) { sh.busy = false; renderSheet(); return; }
+    if (sh.url) URL.revokeObjectURL(sh.url);
+    if (ui.sheet === sh) closeSheet();
+    render(); toast('Picture saved');
+  },
+  'pfp-remove': async () => { if (await setAvatar('')) { closeSheet(); render(); toast('Picture removed'); } },
   'rename-me': async () => {
     const me = member(S.meId);
     const n = (prompt('Your name', me.name) || '').trim().slice(0, 24);
@@ -1226,10 +1325,10 @@ const actions = {
   },
   export: async () => {
     const photos = {};
-    for (const l of S.logs) {
-      if (!l.photo || photos[l.photo]) continue;
-      const blob = await DB.get('photos', l.photo);
-      if (blob) photos[l.photo] = await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(blob); });
+    for (const id of [...S.logs.map((l) => l.photo), ...S.members.map((m) => m.avatar)]) {
+      if (!id || photos[id]) continue;
+      const blob = await DB.get('photos', id);
+      if (blob) photos[id] = await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(blob); });
     }
     const blob = new Blob([JSON.stringify({ app: 'lockin', state: S, photos })], { type: 'application/json' });
     const a = document.createElement('a');
@@ -1333,6 +1432,10 @@ document.addEventListener('submit', async (e) => {
 });
 
 document.addEventListener('change', async (e) => {
+  if (e.target.id === 'pfp-input' && e.target.files[0]) {
+    try { setPfpDraft(await squareImage(e.target.files[0])); } catch { toast('Couldn’t read that image'); }
+    return;
+  }
   if (e.target.id !== 'photo-input') return;
   const file = e.target.files[0];
   if (!file) return;
