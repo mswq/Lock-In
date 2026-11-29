@@ -75,8 +75,8 @@ function makeIcon(size, { full, scale }) {
 const out = path.join(__dirname, '..', 'icons');
 fs.mkdirSync(out, { recursive: true });
 const icon = (size, full, scale = 1) => makeIcon(size, { full, scale });
-fs.writeFileSync(path.join(out, 'icon-192.png'), icon(192, false));
-fs.writeFileSync(path.join(out, 'icon-512.png'), icon(512, false));
-fs.writeFileSync(path.join(out, 'maskable-512.png'), icon(512, true, 0.85));
-fs.writeFileSync(path.join(out, 'apple-touch-icon.png'), icon(180, true));
+fs.writeFileSync(path.join(out, 'stamp-192.png'), icon(192, false));
+fs.writeFileSync(path.join(out, 'stamp-512.png'), icon(512, false));
+fs.writeFileSync(path.join(out, 'stamp-maskable-512.png'), icon(512, true, 0.85));
+fs.writeFileSync(path.join(out, 'stamp-180.png'), icon(180, true));
 console.log('icons written to', out);
