@@ -119,7 +119,7 @@ async function fetchAll(query) {
 }
 
 // The fields people can edit. A new habit also needs its id and group.
-const habitFields = (h) => ({ name: h.name, type: h.type, track: h.track, unit: h.unit || '', ask_photo: !!h.askPhoto, leaderboard: !!h.leaderboard });
+const habitFields = (h) => ({ name: h.name, type: h.type, track: h.track, unit: h.unit || '', ask_photo: !!h.askPhoto, leaderboard: !!h.leaderboard, ...(canGoals() ? { week_goal: h.type === 'good' ? h.weekGoal || 0 : 0 } : {}) });
 const habitRow = (h, groupId) => ({ id: h.id, group_id: groupId, ...habitFields(h) });
 
 // Pull everything for the signed-in person's groups and shape it like local state.
@@ -153,7 +153,7 @@ async function remoteLoad() {
   st.groups = groups.map((g) => ({
     id: g.id, name: g.name, code: g.code, createdBy: g.created_by,
     memberIds: allMembers.filter((m) => m.group_id === g.id).map((m) => m.user_id),
-    habits: habits.filter((h) => h.group_id === g.id).map((h) => ({ id: h.id, name: h.name, type: h.type, track: h.track, unit: h.unit, askPhoto: h.ask_photo, leaderboard: h.leaderboard })),
+    habits: habits.filter((h) => h.group_id === g.id).map((h) => ({ id: h.id, name: h.name, type: h.type, track: h.track, unit: h.unit, askPhoto: h.ask_photo, leaderboard: h.leaderboard, weekGoal: h.week_goal || 0 })),
     lastSeen: prev?.groups.find((x) => x.id === g.id)?.lastSeen ?? Date.now(),
   })).sort((a, b) => gids.indexOf(a.id) - gids.indexOf(b.id));
 
@@ -162,10 +162,13 @@ async function remoteLoad() {
   for (const c of comments) (commentsBy.get(c.log_id) || commentsBy.set(c.log_id, []).get(c.log_id)).push({ id: c.id, memberId: c.user_id, text: c.text, ts: Date.parse(c.created_at) });
   st.logs = logs.map((l) => ({
     id: l.id, groupId: l.group_id, habitId: l.habit_id, memberId: l.user_id, ts: Date.parse(l.ts),
-    note: l.note, amount: l.amount, photo: l.photo, photos: l.photos || [], props: propsBy.get(l.id) || [], comments: commentsBy.get(l.id) || [],
+    note: l.note, amount: l.amount, photo: l.photo, photos: l.photos || [], editedAt: l.edited_at ? Date.parse(l.edited_at) : null, props: propsBy.get(l.id) || [], comments: commentsBy.get(l.id) || [],
   }));
   // Several photos per post need a database update; until it has run, posts take one.
   st.canPhotos = logs.length ? 'photos' in logs[0] : !(await sb.from('logs').select('photos').limit(1)).error;
+  // Editing posts and weekly goals need the 2 Dec database update; until it has run, both stay hidden.
+  st.canEdit = logs.length ? 'edited_at' in logs[0] : !(await sb.from('logs').select('edited_at').limit(1)).error;
+  st.canGoals = habits.length ? 'week_goal' in habits[0] : !(await sb.from('habits').select('week_goal').limit(1)).error;
   if (!st.groups.some((g) => g.id === st.activeGroupId)) st.activeGroupId = st.groups[0].id;
   return st;
 }
@@ -303,6 +306,8 @@ async function photoUrl(id, bucket = 'photos') {
 const MAX_PHOTOS = 6;
 const photosOf = (l) => (l.photos?.length ? l.photos : l.photo ? [l.photo] : []);
 const canPhotos = () => !SYNC || !!S.canPhotos;
+const canEdit = () => !SYNC || !!S.canEdit;
+const canGoals = () => !SYNC || !!S?.canGoals;
 async function dropPhotos(ids) {
   for (const id of ids) if (!S.logs.some((l) => photosOf(l).includes(id))) await DB.del('photos', id).catch(() => {});
 }
@@ -418,6 +423,10 @@ function goodStreak(groupId, memberId, habitId, asOf = Date.now()) {
   while (days.has(dayKey(d))) { n++; d = addDays(d, -1); }
   return n;
 }
+// Weekly goal: days in the week with at least one post. 0 means no goal.
+const goalOf = (h) => (h?.type === 'good' && canGoals() && h.weekGoal) || 0;
+const goalDays = (h, memberId, ws = startOfWeek(Date.now())) => new Set(logsIn(ws, addDays(ws, 7), (l) => l.habitId === h.id && l.memberId === memberId).map((l) => dayKey(l.ts))).size;
+const ring = (h, n, cls = '') => `<i class="ring ${inkOf(h).k} ${cls}" style="--p:${Math.min(1, n / goalOf(h))}" aria-hidden="true"></i>`;
 function cleanStreak(groupId, memberId, habitId) {
   const mine = S.logs.filter((l) => l.groupId === groupId && l.memberId === memberId && l.habitId === habitId);
   if (!mine.length) return null;
@@ -454,7 +463,7 @@ const ordinal = (n) => n + (n % 100 > 10 && n % 100 < 14 ? 'th' : ['th', 'st', '
 
 // ---------------------------------------------------------------- UI state
 const ui = {
-  tab: 'today', view: null, filter: 'all', weekOffset: 0, lbIndex: 0, sheet: null,
+  tab: 'today', view: null, filter: 'all', weekOffset: 0, lb: 'all', lbOpen: null, sheet: null,
   auth: { step: 'email', email: '', error: '', busy: false }, setup: { error: '', busy: false }, loadError: false,
   pendingJoin: null, pendingOpen: null,
   log: null, // the card on the press: what's being logged
@@ -473,7 +482,7 @@ function toast(msg) {
 function switchGroup(id) {
   if (!groupById(id)) return;
   S.activeGroupId = id;
-  ui.filter = 'all'; ui.lbIndex = 0; ui.view = null;
+  ui.filter = 'all'; ui.lb = 'all'; ui.lbOpen = null; ui.view = null;
   ui.monthOffset = 0; ui.dayFilter = null;
   save();
 }
@@ -495,7 +504,7 @@ function renderMain() {
   if (!S) { app.innerHTML = SYNC ? renderSplash(ui.loadError ? 'Couldn’t load your groups.' : '') : renderOnboarding(); return; }
   if (SYNC && !member(S.meId).name) { app.innerHTML = renderNameStep(); return; }
   if (!S.groups.length) { app.innerHTML = renderFirstGroup(); return; }
-  const view = ui.view && { post: renderPostPage, money: renderMoney, recap: renderRecap }[ui.view.kind]();
+  const view = ui.view && { post: renderPostPage, money: renderMoney, recap: renderRecap, wrap: renderWrap }[ui.view.kind]();
   if (!view) ui.view = null;
   const body = view || { today: renderToday, feed: renderFeed, stats: renderStats, group: renderGroup }[ui.tab]();
   app.innerHTML = body + (ui.view?.kind === 'post' ? '' : renderNav());
@@ -632,7 +641,7 @@ function renderToday() {
   const g = G(), sh = currentLog();
   const h = habitIn(g.id, sh.habitId);
   const chips = (type) => g.habits.filter((x) => x.type === type)
-    .map((x) => `<button class="chip ${tone(x)} ${sh.habitId === x.id ? 'on' : ''}" data-action="pick-habit" data-id="${x.id}" aria-pressed="${sh.habitId === x.id}"><i class="${inkOf(x).k}"></i>${esc(x.name)}</button>`).join('');
+    .map((x) => `<button class="chip ${tone(x)} ${sh.habitId === x.id ? 'on' : ''}" data-action="pick-habit" data-id="${x.id}" aria-pressed="${sh.habitId === x.id}">${goalOf(x) ? ring(x, goalDays(x, S.meId)) : `<i class="${inkOf(x).k}"></i>`}${esc(x.name)}</button>`).join('');
   const ph = !h ? '' : h.track === 'amount' ? (signOf(h) ? `${signOf(h)}18` : `3 ${h.unit || ''}`.trim())
     : h.track === 'time' ? `20 ${h.unit || 'min'}` : h.unit ? `4 ${h.unit}` : '45 min';
   const targets = sh.habitId ? crossPostTargets(sh.habitId) : [];
@@ -645,6 +654,7 @@ function renderToday() {
       <button class="link" data-action="see-feed">See it in the feed</button></div>`
     : !g.habits.length ? '<div class="empty"><b>No habits yet</b>Add one in the Group tab first.</div>'
     : `<div class="chips wrap">${chips('good')}${chips('bad')}</div>
+      ${goalOf(h) ? `<p class="so-far">${goalLine(h)}</p>` : ''}
       ${sign ? `<p class="so-far">${h.type === 'bad' ? `You’ve spent <b>${fmtMoney(spent, sign)}</b> on this in` : `<b>${fmtMoney(spent, sign)}</b> so far in`} ${monthName(Date.now())}</p>` : ''}
       <label class="sr" for="log-note">What happened?</label>
       <textarea class="field line" id="log-note" maxlength="500" rows="1" placeholder="What happened?">${esc(sh.note || '')}</textarea>
@@ -658,13 +668,22 @@ function renderToday() {
       ${targets.length ? `<div class="label also">Also post to</div>
         ${targets.map(({ g: tg }) => `<button type="button" class="toggle ${sh.also.includes(tg.id) ? 'on' : ''}" data-action="toggle-also" data-id="${tg.id}" aria-pressed="${sh.also.includes(tg.id)}"><span>${esc(tg.name)}</span><span class="check">${ICON.check}</span></button>`).join('')}` : ''}
       <button class="btn-primary hold ${inkOf(h).k}" data-hold aria-label="${h ? `Post ${esc(h.name)}` : 'Pick a habit first'}" ${h ? '' : 'disabled'}><i aria-hidden="true"></i><span>Hold to ${h?.type === 'bad' ? 'own it' : 'lock in'}</span></button>`;
+  const lastMonth = startOfMonth(Date.now(), -1);
+  const wrapCard = new Date().getDate() <= 7 && logsIn(lastMonth, startOfMonth(Date.now()), (l) => l.memberId === S.meId).length
+    ? `<button class="wrap-card" data-action="open-wrap"><small>Your month</small><b>${esc(monthName(lastMonth))} is ready</b><span>See your wins, best streak and more ${ICON.right}</span></button>` : '';
   return `${topBar()}
+    ${wrapCard}
     <div id="today" data-g="${g.id}">
       <div id="press-slot" class="press"></div>
       ${form}
     </div>
     ${renderCalendar()}
     ${last ? `<h2 class="latest">Latest seal</h2><article class="paper ${tone(H(last))}" data-action="open-post" data-id="${last.id}" tabindex="0" role="button" aria-label="Open your latest post">${paperBody(last)}</article>` : ''}`;
+}
+
+function goalLine(h) {
+  const n = goalDays(h, S.meId), left = goalOf(h) - n;
+  return `${esc(h.name)}: <b>${n} of ${goalOf(h)}</b> this week. ${left <= 0 ? 'Goal hit.' : `${left === 1 ? 'One' : left} more to hit your goal.`}`;
 }
 
 function renderFeed() {
@@ -720,7 +739,7 @@ function renderPost(l) {
   return `<article class="paper post ${tone(H(l))}" data-action="open-post" data-id="${l.id}">
     <div class="post-head">
       ${avatar(l.memberId, 'sm')}<b>${esc(memberName(l.memberId))}</b>
-      <time>${timeAgo(l.ts)}</time>
+      <time>${timeAgo(l.ts)}${l.editedAt ? ' · Edited' : ''}</time>
     </div>
     ${paperBody(l)}
     <div class="post-actions">
@@ -774,9 +793,9 @@ function renderPostPage() {
   const mine = l.memberId === S.meId;
   const label = mine ? 'Add a comment' : `Comment to ${esc(memberName(l.memberId))}`;
   const list = threadOf(l.comments.map((c) => ({ ...c })));
-  return `${backBar(mine ? `<button class="link" data-action="delete-log" data-id="${l.id}">Delete post</button>` : '')}
+  return `${backBar(mine ? `<span class="top-links">${canEdit() ? `<button class="link" data-action="edit-post" data-id="${l.id}">Edit</button>` : ''}<button class="link" data-action="delete-log" data-id="${l.id}">Delete</button></span>` : '')}
     <article class="paper post ${tone(h)}" id="post" data-id="${l.id}">
-      <div class="post-head">${avatar(l.memberId, 'sm')}<b>${esc(memberName(l.memberId))}</b><time>${timeAgo(l.ts)}</time></div>
+      <div class="post-head">${avatar(l.memberId, 'sm')}<b>${esc(memberName(l.memberId))}</b><time>${timeAgo(l.ts)}${l.editedAt ? ' · Edited' : ''}</time></div>
       ${paperBody(l)}
       <div class="post-actions">${propButton(l)}<span class="props">${l.props.length ? esc(l.props.map(memberName).join(', ')) : mine ? 'No props yet' : 'Give props'}</span></div>
       <div class="notes">
@@ -924,21 +943,12 @@ function renderStats() {
     return n ? { n, label: /^ate /i.test(h.name) ? `No ${h.name.toLowerCase().replace(/^ate /, 'eating ')}` : `Clean from ${h.name.toLowerCase()}`, k: inkOf(h).k } : null;
   }).filter(Boolean).sort((a, b) => b.n - a.n);
 
-  const lbHabits = g.habits.filter((h) => h.leaderboard);
-  let lb = '';
-  if (lbHabits.length) {
-    const h = lbHabits[ui.lbIndex % lbHabits.length];
-    const rows = g.memberIds.map((id) => ({ id, n: logsIn(ws, we, (l) => l.memberId === id && l.habitId === h.id).length }));
-    rows.sort((a, b) => (h.type === 'good' ? b.n - a.n : a.n - b.n) || memberName(a.id).localeCompare(memberName(b.id)));
-    const max = Math.max(1, ...rows.map((r) => r.n));
-    lb = `<div class="block">
-      <div class="card-head"><h3>Leaderboard: ${esc(h.name)}</h3>
-        ${lbHabits.length > 1 ? '<button class="btn-small light" data-action="lb-next">Change habit</button>' : ''}</div>
-      ${h.type === 'bad' ? '<div class="sub">Fewer is better</div>' : ''}
-      ${rows.map((r) => `<div class="lb ${r.id === S.meId ? 'me' : ''}"><span class="nm">${esc(memberName(r.id))}</span>
-        <div class="bar ${inkOf(h).k}"><i style="width:${(r.n / max) * 100}%"></i></div><span class="val">${r.n}</span></div>`).join('')}
-    </div>`;
-  }
+  const goals = g.habits.filter(goalOf);
+  const goalsBlock = goals.length ? `<div class="block"><h3>Goals</h3>${goals.map((h) => {
+    const n = goalDays(h, S.meId, ws), gl = goalOf(h), hit = g.memberIds.filter((id) => goalDays(h, id, ws) >= gl);
+    return `<div class="goal-row">${ring(h, n, 'big')}<div><b>${esc(h.name)}</b><small>${n >= gl ? 'Goal hit' : ui.weekOffset ? 'Missed' : `${gl - n} more to go`}</small></div><span class="val">${n} of ${gl}</span></div>
+      ${g.memberIds.length > 1 ? `<div class="goal-who">${hit.length ? `<span>Hit it</span>${hit.map((id) => `<span class="pal">${avatar(id, 'xs')}${esc(memberName(id))}</span>`).join('')}` : `<span>Nobody’s hit it ${ui.weekOffset ? 'that week' : 'yet'}</span>`}</div>` : ''}`;
+  }).join('')}</div>` : '';
 
   return `
     <header class="top">${groupSwitcher()}</header>
@@ -953,6 +963,7 @@ function renderStats() {
       <div class="kb"><b>${slips}</b><span>${slips === 1 ? 'slip' : 'slips'}</span><small>${sign(ds)} vs last week</small></div>
     </div>
     <button class="list-btn recap-link" data-action="open-recap"><span>Yesterday’s stats</span>${ICON.right}</button>
+    <button class="list-btn recap-link" data-action="open-wrap"><span>${esc(monthName(startOfMonth(Date.now(), -1)))} wrap-up</span>${ICON.right}</button>
     ${renderMoneyCards()}
     <div class="block">
       <div class="hgrid"><h3>Habits</h3>${'MTWTFSS'.split('').map((d) => `<div class="dow">${d}</div>`).join('')}${grid}</div>
@@ -960,8 +971,93 @@ function renderStats() {
     ${ui.weekOffset === 0 ? `<div class="block"><h3>Streaks</h3>${streaks.length
       ? `<div class="streaks">${streaks.slice(0, 4).map((s) => `<div class="streak ${s.k}"><img src="foil/seal-${s.k}.webp" alt=""><div><b>${plural(s.n, 'day')}</b><small>${esc(s.label)}</small></div></div>`).join('')}</div>`
       : '<div class="sub">Log a habit two days in a row to start a streak.</div>'}</div>` : ''}
-    ${lb}
+    ${goalsBlock}
+    ${renderLeaderboard(ws)}
   `;
+}
+
+// One table: everyone's week as seven dots and a total. "All habits" scores a point per win and takes one off per slip.
+function renderLeaderboard(ws) {
+  const g = G(), lbHabits = g.habits.filter((h) => h.leaderboard);
+  if (!lbHabits.length) return '';
+  if (ui.lb !== 'all' && !lbHabits.some((h) => h.id === ui.lb)) ui.lb = 'all';
+  const h = ui.lb === 'all' ? null : habitIn(g.id, ui.lb), we = addDays(ws, 7);
+  const days = [...Array(7)].map((_, i) => dayKey(addDays(ws, i)));
+  const rows = g.memberIds.map((id) => {
+    const wk = logsIn(ws, we, (l) => l.memberId === id && (h ? l.habitId === h.id : H(l).leaderboard));
+    const good = h ? wk : wk.filter((l) => H(l).type === 'good');
+    const on = new Set(good.map((l) => dayKey(l.ts)));
+    const by = lbHabits.map((x) => ({ x, n: wk.filter((l) => l.habitId === x.id).length })).filter((b) => b.n);
+    return { id, n: h ? wk.length : good.length - (wk.length - good.length), dots: days.map((d) => on.has(d)), by };
+  });
+  const better = (a, b) => (h?.type === 'bad' ? a.n - b.n : b.n - a.n);
+  rows.sort((a, b) => better(a, b) || memberName(a.id).localeCompare(memberName(b.id)));
+  const first = rows[0], tied = rows.filter((r) => r.n === first.n), me = rows.find((r) => r.id === S.meId);
+  const level = me && rows.filter((r) => r !== me && r.n === me.n);
+  const lines = [];
+  if (rows.length > 1 && rows.some((r) => r.n)) {
+    if (tied.length === 1) lines.push(`${first.id === S.meId ? 'You lead' : `${esc(memberName(first.id))} leads`} by ${Math.abs(first.n - rows[1].n)}.`);
+    else lines.push(`${tied.length === rows.length ? 'Everyone’s level' : `${tied.map((r) => esc(memberName(r.id))).join(' and ').replace(/^You and (.*)$/, 'You and $1')} are level at the top`}.`);
+    if (level?.length && tied.length === 1 && me !== first) lines.push(`You’re level with ${level.map((r) => esc(memberName(r.id))).join(' and ')}.`);
+  }
+  const chip = (id, label, cls = '') => `<button class="chip ${cls} ${ui.lb === id ? 'on' : ''}" data-action="lb-pick" data-id="${id}" aria-pressed="${ui.lb === id}">${esc(label)}</button>`;
+  return `<div class="block">
+    <h3>Leaderboard</h3>
+    <div class="chips lb-chips">${chip('all', 'All habits')}${lbHabits.map((x) => chip(x.id, x.name, tone(x))).join('')}</div>
+    <div class="sub">${h ? (h.type === 'bad' ? 'Fewer is better' : 'Posts this week') : 'A point for each win, minus one for each slip'}</div>
+    <div class="stand">
+      <div class="stand-head"><span></span><span></span><span class="days" aria-hidden="true">${'MTWTFSS'.split('').map((d) => `<i>${d}</i>`).join('')}</span><span>${h ? 'Total' : 'Score'}</span></div>
+      ${rows.map((r, i) => {
+        const open = !h && ui.lbOpen === r.id;
+        const place = i && better(r, rows[i - 1]) === 0 ? '=' : i + 1;
+        const inner = `<span class="rk">${place}</span><span class="who">${avatar(r.id, 'xs')}<span>${esc(memberName(r.id))}</span></span>
+          <span class="days" aria-label="${r.dots.filter(Boolean).length} of 7 days">${r.dots.map((d) => `<i class="${d ? 'on' : ''}"></i>`).join('')}</span><b>${r.n}</b>`;
+        return `${h ? `<div class="srow ${r.id === S.meId ? 'me' : ''} ${inkOf(h).k}">${inner}</div>`
+          : `<button class="srow ${r.id === S.meId ? 'me' : ''}" data-action="lb-open" data-id="${r.id}" aria-expanded="${open}">${inner}</button>`}
+          ${open ? `<div class="brk">${r.by.length ? r.by.map((b) => `<span class="${tone(b.x)}"><i class="${inkOf(b.x).k}"></i>${esc(b.x.name)} ${b.x.type === 'bad' ? `−${b.n}` : b.n}</span>`).join('') : '<span>Nothing yet this week</span>'}</div>` : ''}`;
+      }).join('')}
+    </div>
+    ${lines.length ? `<p class="sub lb-note">${lines.join(' ')}</p>` : ''}
+  </div>`;
+}
+
+// ---------------------------------------------------------------- monthly wrap-up
+function bestRun(set, from, to) {
+  let best = 0, n = 0;
+  for (let d = from; d < to; d = addDays(d, 1)) { n = set.has(dayKey(d)) ? n + 1 : 0; best = Math.max(best, n); }
+  return best;
+}
+function renderWrap() {
+  const g = G(), from = ui.view.month, to = startOfMonth(from, 1), prevFrom = startOfMonth(from, -1);
+  const of = (id, a = from, b = to) => logsIn(a, b, (l) => l.memberId === id);
+  const mine = of(S.meId), good = mine.filter((l) => H(l).type === 'good'), slips = mine.length - good.length;
+  const streak = g.habits.filter((h) => h.type === 'good').map((h) => ({ h, n: bestRun(new Set(good.filter((l) => l.habitId === h.id).map((l) => dayKey(l.ts))), from, to) })).sort((a, b) => b.n - a.n)[0];
+  const wins = g.memberIds.map((id) => ({ id, n: of(id).filter((l) => H(l).type === 'good').length })).sort((a, b) => b.n - a.n);
+  const place = 1 + wins.filter((w) => w.n > good.length).length;
+  const top = mine.filter((l) => l.props.length).sort((a, b) => b.props.length - a.props.length || photosOf(b).length - photosOf(a).length || b.ts - a.ts)[0];
+  const byHabit = g.habits.filter((h) => h.type === 'good').map((h) => ({ h, n: good.filter((l) => l.habitId === h.id).length })).filter((x) => x.n).sort((a, b) => b.n - a.n);
+  const max = Math.max(1, ...byHabit.map((x) => x.n));
+  const money = g.habits.filter(signOf).map((h) => {
+    const rows = moneyRows(h, logsIn(from, to, (l) => l.habitId === h.id)), me = rows.find((r) => r.id === S.meId);
+    return me && { h, me, place: 1 + rows.filter((r) => (h.type === 'good' ? r.n > me.n : r.n < me.n)).length, of: rows.length };
+  }).filter(Boolean);
+  // Posts are only loaded for the last 70 days, so compare with the month before only when it's all here.
+  const before = of(S.meId, prevFrom, from), prevSlips = before.length && (!SYNC || prevFrom >= Date.now() - 70 * DAY) ? before.filter((l) => H(l).type === 'bad').length : null;
+  const name = monthName(from);
+  if (!mine.length) return `${backBar()}<div class="empty"><b>Nothing in ${esc(name)}</b>Post this month and next month’s wrap-up fills itself in.</div>`;
+  return `${backBar(`<span class="sub">${esc(g.name)}</span>`)}
+    <div class="wrap-page">
+      <p class="wrap-kicker">Your ${esc(name)}</p>
+      <div class="wrap-big"><b>${good.length}</b><span>${good.length === 1 ? 'win' : 'wins'}</span></div>
+      <div class="wrap-two">
+        ${streak?.n ? `<div><b>${streak.n}</b><span>day best streak</span><small>${esc(streak.h.name)}</small></div>` : ''}
+        ${wins.length > 1 ? `<div><b>${ordinal(place)}</b><span>of ${wins.length} in the group</span><small>${place === 1 ? 'Most wins' : `${esc(memberName(wins[0].id))} ${wins[0].id === S.meId ? 'were' : 'was'} 1st`}</small></div>` : ''}
+      </div>
+      ${top ? `<h2 class="latest">Your most-propped post</h2><article class="paper ${tone(H(top))}" data-action="open-post" data-id="${top.id}" tabindex="0" role="button">${paperBody(top)}<p class="meta">${plural(top.props.length, 'prop')}</p></article>` : ''}
+      ${byHabit.length ? `<div class="block"><h3>By habit</h3>${byHabit.map((x) => `<div class="lb me"><span class="nm">${esc(x.h.name)}</span><div class="bar ${inkOf(x.h).k}"><i style="width:${(x.n / max) * 100}%"></i></div><span class="val">${x.n}</span></div>`).join('')}</div>` : ''}
+      ${money.length ? `<div class="block"><h3>Money</h3>${money.map((m) => `<div class="wrap-line"><span>${esc(m.h.name)}</span><span><b>${fmtMoney(m.me.n, signOf(m.h))}</b>${m.of > 1 ? `, ${ordinal(m.place)} ${m.h.type === 'bad' ? 'least' : 'most'} of ${m.of}` : ''}</span></div>`).join('')}</div>` : ''}
+      <div class="block"><h3>Slips</h3><p class="wrap-slips">${slips}${prevSlips != null ? `<span>${slips < prevSlips ? `down from ${prevSlips}` : slips > prevSlips ? `up from ${prevSlips}` : 'same as'} in ${esc(monthName(prevFrom))}</span>` : ''}</p></div>
+    </div>`;
 }
 
 function renderMoneyCards() {
@@ -1027,7 +1123,7 @@ function renderSheet() {
   const sh = ui.sheet;
   if (!sh || !S) { root.innerHTML = ''; document.body.style.overflow = ''; return; }
   document.body.style.overflow = 'hidden';
-  root.innerHTML = { habit: sheetHabit, activity: sheetActivity, groups: sheetGroups, 'new-group': sheetNewGroup, join: sheetJoin, pfp: sheetPfp, push: sheetPush }[sh.kind](sh);
+  root.innerHTML = { habit: sheetHabit, edit: sheetEdit, activity: sheetActivity, groups: sheetGroups, 'new-group': sheetNewGroup, join: sheetJoin, pfp: sheetPfp, push: sheetPush }[sh.kind](sh);
   hydratePhotos(root);
 }
 
@@ -1096,6 +1192,14 @@ function sheetHabit(sh) {
       <button type="button" class="good ${d.type === 'good' ? 'on' : ''}" data-action="draft" data-k="type" data-v="good"><b>Good habit</b><small>More is better</small></button>
       <button type="button" class="bad ${d.type === 'bad' ? 'on' : ''}" data-action="draft" data-k="type" data-v="bad"><b>Bad habit</b><small>Less is better</small></button>
     </div>
+    ${d.type === 'good' && canGoals() ? `<div class="label">Weekly goal</div>
+    <div class="stepper">
+      <button type="button" data-action="goal" data-d="-1" aria-label="Fewer days" ${d.weekGoal ? '' : 'disabled'}>−</button>
+      <b>${d.weekGoal || 'Off'}</b>
+      <button type="button" data-action="goal" data-d="1" aria-label="More days" ${d.weekGoal >= 7 ? 'disabled' : ''}>+</button>
+      <span>${d.weekGoal ? `day${d.weekGoal > 1 ? 's' : ''} a week` : 'No goal'}</span>
+    </div>
+    <p class="hint">Everyone sees their own progress, and Stats shows who hit it.</p>` : ''}
     <div class="label">Track it as</div>
     <div class="seg">${seg('checkin', 'Check-in')}${seg('amount', 'Amount')}${seg('time', 'Time')}</div>
     ${d.track !== 'checkin' ? `<label class="label" for="h-unit">Unit</label>
@@ -1106,6 +1210,30 @@ function sheetHabit(sh) {
     ${!sh.editId ? '' : canDeleteHabit(G(), sh.editId) ? '<button class="btn-secondary btn-danger" data-action="delete-habit">Delete habit</button>' : '<p class="note-box">Friends have posted to this habit, so only the group’s creator can delete it.</p>'}
   </div></div>
   <div class="sheet-foot"><div><button class="btn-primary" data-action="save-habit">${sh.editId ? 'Save changes' : `Add habit to ${esc(G().name)}`}</button></div></div>`;
+}
+
+function sheetEdit(sh) {
+  const l = S.logs.find((x) => x.id === sh.id), h = l && H(l);
+  if (!h) return '';
+  const room = (canPhotos() ? MAX_PHOTOS : 1) - sh.photos.length, sign = signOf(h);
+  return `<div class="sheet"><div class="sheet-inner">
+    ${sheetHead('Edit post')}
+    <p class="hint">${esc(h.name)} · ${esc(fmtLongDate(l.ts))}. The habit and day stay as posted.</p>
+    <label class="label" for="e-note">Note</label>
+    <textarea class="field" id="e-note" maxlength="500" rows="3" placeholder="What happened?">${esc(sh.note)}</textarea>
+    <label class="label" for="e-amount">Amount</label>
+    <input class="field" id="e-amount" maxlength="40" autocomplete="off" ${sign ? 'inputmode="decimal"' : ''} placeholder="Optional" value="${esc(sh.amount)}">
+    <div class="label">Photos</div>
+    <div class="thumbs">${sh.photos.map((p, i) => `<div><img ${p.url ? `src="${p.url}"` : `data-photo="${esc(p.id)}" ${photoUrls.has(p.id) ? `src="${photoUrls.get(p.id)}"` : ''}`} alt="Photo ${i + 1}"><button type="button" data-action="edit-remove-photo" data-i="${i}" aria-label="Remove photo ${i + 1}"><span>${ICON.x}</span></button></div>`).join('')}${room > 0 ? `<label for="edit-photo-input" class="add">${ICON.plus}<span class="sr">Add a photo</span></label>` : ''}</div>
+    <input id="edit-photo-input" type="file" accept="image/*" ${room > 1 ? 'multiple' : ''} class="sr">
+  </div></div>
+  <div class="sheet-foot"><div><button class="btn-primary" data-action="save-edit" ${sh.busy ? 'disabled' : ''}>${sh.busy ? 'Saving' : 'Save changes'}</button></div></div>`;
+}
+function captureEdit() {
+  const sh = ui.sheet;
+  if (sh?.kind !== 'edit') return;
+  sh.note = $('#e-note')?.value ?? sh.note;
+  sh.amount = $('#e-amount')?.value ?? sh.amount;
 }
 
 function sheetGroups() {
@@ -1389,7 +1517,51 @@ const actions = {
   },
   filter: (el) => { ui.filter = el.dataset.id; render(); },
   week: (el) => { ui.weekOffset = Math.min(0, ui.weekOffset + Number(el.dataset.d)); render(); },
-  'lb-next': () => { ui.lbIndex++; render(); },
+  'lb-pick': (el) => { ui.lb = el.dataset.id; ui.lbOpen = null; renderMain(); },
+  'lb-open': (el) => { ui.lbOpen = ui.lbOpen === el.dataset.id ? null : el.dataset.id; renderMain(); },
+  'open-wrap': () => openView({ kind: 'wrap', month: startOfMonth(Date.now(), -1) }),
+  'edit-post': (el) => {
+    const l = S.logs.find((x) => x.id === el.dataset.id);
+    if (l) openSheet({ kind: 'edit', id: l.id, note: l.note, amount: l.amount, photos: photosOf(l).map((id) => ({ id })), busy: false });
+  },
+  'edit-remove-photo': (el) => {
+    captureEdit();
+    const sh = ui.sheet;
+    if (sh.busy) return;
+    const [p] = sh.photos.splice(Number(el.dataset.i), 1);
+    if (p?.url) URL.revokeObjectURL(p.url);
+    renderSheet();
+  },
+  'save-edit': async () => {
+    captureEdit();
+    const sh = ui.sheet, l = S.logs.find((x) => x.id === sh?.id), h = l && H(l);
+    if (!h || sh.busy) return;
+    const sign = signOf(h), amount = sh.amount.trim(), note = sh.note.trim();
+    const fresh = sh.photos.filter((p) => p.blob);
+    const ids = [];
+    if (!SYNC) for (const p of fresh) { p.id = uid(); try { await DB.set('photos', p.id, p.blob); } catch { toast('A photo couldn’t be saved'); } }
+    else for (const p of fresh) p.id = `${l.groupId}/${l.id}-${uid().slice(0, 8)}.jpg`;
+    const photos = sh.photos.map((p) => p.id);
+    const gone = photosOf(l).filter((id) => !photos.includes(id));
+    const next = { note, amount: sign && /^[\d.,]+$/.test(amount) && moneyOf(amount) ? sign + amount : amount, photo: photos[0] || null, photos };
+    sh.busy = true; renderSheet();
+    const uploaded = [];
+    const ok = await remote(async () => {
+      for (const p of fresh) { must(await sb.storage.from('photos').upload(p.id, p.blob, { contentType: 'image/jpeg', upsert: false })); uploaded.push(p.id); }
+      must(await sb.from('logs').update({ note: next.note, amount: next.amount, photo: next.photo, ...(canPhotos() ? { photos } : {}) }).eq('id', l.id).select('id'));
+      fresh.forEach((p) => DB.set('photos', p.id, p.blob).catch(() => {}));
+    });
+    if (!ok) {
+      if (uploaded.length) Promise.resolve(sb.storage.from('photos').remove(uploaded)).catch(() => {});
+      if (ui.sheet === sh) { sh.busy = false; renderSheet(); }
+      return;
+    }
+    if (SYNC && gone.length) Promise.resolve(sb.storage.from('photos').remove(gone)).catch(() => {});
+    Object.assign(l, next, { editedAt: Date.now() });
+    fresh.forEach((p) => { if (p.url) { photoUrls.set(p.id, p.url); } });
+    await dropPhotos(gone);
+    await save(); closeSheet(); render(); toast('Post updated');
+  },
   month: (el) => { ui.monthOffset = Number(el.dataset.o); ui.dayFilter = null; render(); },
   day: (el) => { ui.dayFilter = Number(el.dataset.t); ui.filter = 'all'; ui.tab = 'feed'; ui.view = null; if (ui.log?.sealed) ui.log = null; window.scrollTo(0, 0); render(); },
   'next-card': () => {
@@ -1592,7 +1764,7 @@ const actions = {
   },
 
   // habits
-  'new-habit': () => openSheet({ kind: 'habit', editId: null, draft: { name: '', type: 'good', track: 'checkin', unit: '', askPhoto: false, leaderboard: true } }),
+  'new-habit': () => openSheet({ kind: 'habit', editId: null, draft: { name: '', type: 'good', track: 'checkin', unit: '', askPhoto: false, leaderboard: true, weekGoal: 0 } }),
   'edit-habit': (el) => { const h = habitIn(G().id, el.dataset.id); openSheet({ kind: 'habit', editId: h.id, draft: { ...h } }); },
   draft: (el) => {
     captureDraft();
@@ -1601,6 +1773,7 @@ const actions = {
     if (k === 'track' && v === 'time' && !ui.sheet.draft.unit) ui.sheet.draft.unit = 'min';
     renderSheet();
   },
+  goal: (el) => { captureDraft(); const d = ui.sheet.draft; d.weekGoal = Math.max(0, Math.min(7, (d.weekGoal || 0) + Number(el.dataset.d))); renderSheet(); },
   'draft-toggle': (el) => { captureDraft(); const k = el.dataset.k; ui.sheet.draft[k] = !ui.sheet.draft[k]; renderSheet(); },
   'save-habit': async () => {
     captureDraft();
@@ -1608,6 +1781,7 @@ const actions = {
     d.name = d.name.trim();
     if (!d.name) { toast('Give the habit a name'); $('#h-name')?.focus(); return; }
     if (d.track === 'checkin') d.unit = '';
+    if (d.type !== 'good') d.weekGoal = 0;
     const editId = ui.sheet.editId;
     const h = editId ? { ...habitIn(g.id, editId), ...d } : { ...d, id: uid() };
     const ok = await remote(async () => must(editId
@@ -1824,6 +1998,24 @@ document.addEventListener('change', async (e) => {
   }
   if (e.target.id === 'pfp-input' && e.target.files[0]) {
     try { setPfpDraft(await squareImage(e.target.files[0])); } catch { toast('Couldn’t read that image'); }
+    return;
+  }
+  if (e.target.id === 'edit-photo-input') {
+    const files = [...e.target.files], sh = ui.sheet;
+    e.target.value = '';
+    if (!files.length || sh?.kind !== 'edit' || sh.busy) return;
+    captureEdit();
+    const cap = canPhotos() ? MAX_PHOTOS : 1;
+    if (files.length > cap - sh.photos.length) toast(`Up to ${plural(cap, 'photo')} per post`);
+    for (const file of files.slice(0, cap - sh.photos.length)) {
+      try {
+        const blob = await compressImage(file);
+        if (ui.sheet !== sh || sh.busy || sh.photos.length >= cap) return;
+        captureEdit();
+        sh.photos.push({ blob, url: URL.createObjectURL(blob) });
+        renderSheet();
+      } catch { toast('Couldn’t read that image'); }
+    }
     return;
   }
   if (e.target.id !== 'photo-input') return;
