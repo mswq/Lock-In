@@ -1,5 +1,5 @@
 // Service worker: makes the app work offline and installable.
-const VERSION = 'lockin-v15';
+const VERSION = 'lockin-v16';
 const SHELL = [
   './',
   './index.html',

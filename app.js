@@ -743,7 +743,6 @@ function commentText(text) {
 }
 
 // ---------------------------------------------------------------- pages that open on top of a tab
-const QUICK = ['Respect', 'Proud of you', 'Love this', 'We go again'];
 const backBar = (right = '') => `<header class="top"><button class="back" data-action="back">${ICON.left}Back</button>${right}</header>`;
 function openView(view) {
   ui.view = { ...view, prev: ui.view, y: window.scrollY };
@@ -758,34 +757,40 @@ function leaveView() {
   render(); window.scrollTo(0, v.y || 0);
 }
 
+// A comment that starts with @Name answers that person's latest earlier comment, so it sits under it.
+function threadOf(comments) {
+  const top = [], kids = new Map();
+  comments.forEach((c, i) => {
+    const to = c.text.match(/^@(\S+)/)?.[1]?.toLowerCase();
+    const parent = to && comments.slice(0, i).reverse().find((p) => (member(p.memberId).name || '').toLowerCase().split(/\s/)[0] === to && p.memberId !== c.memberId);
+    const root = parent && (parent.root || parent);
+    if (root) { c.root = root; kids.get(root.id).push(c); } else { c.root = null; top.push(c); kids.set(c.id, []); }
+  });
+  return top.flatMap((c) => [c, ...kids.get(c.id)]);
+}
 function renderPostPage() {
   const v = ui.view, l = S.logs.find((x) => x.id === v.id), h = l && H(l);
   if (!h) return '';
   const mine = l.memberId === S.meId;
   const label = mine ? 'Add a comment' : `Comment to ${esc(memberName(l.memberId))}`;
+  const list = threadOf(l.comments.map((c) => ({ ...c })));
   return `${backBar(mine ? `<button class="link" data-action="delete-log" data-id="${l.id}">Delete post</button>` : '')}
-    <div id="post" data-id="${l.id}">
-    <article class="paper post ${tone(h)}">
+    <article class="paper post ${tone(h)}" id="post" data-id="${l.id}">
       <div class="post-head">${avatar(l.memberId, 'sm')}<b>${esc(memberName(l.memberId))}</b><time>${timeAgo(l.ts)}</time></div>
       ${paperBody(l)}
       <div class="post-actions">${propButton(l)}<span class="props">${l.props.length ? esc(l.props.map(memberName).join(', ')) : mine ? 'No props yet' : 'Give props'}</span></div>
-    </article>
-    <h2 class="latest">${l.comments.length ? plural(l.comments.length, 'comment') : 'No comments yet'}</h2>
-    <div class="thread">${l.comments.map((c) => {
-      const me = c.memberId === S.meId;
-      return `<div class="msg ${me ? 'me' : ''}">${me ? '' : avatar(c.memberId, 'sm')}<div>
-        <p class="bub">${me ? '' : `<b>${esc(memberName(c.memberId))}</b>`}${commentText(c.text)}</p>
-        <small>${timeAgo(c.ts)}${me ? `<button class="link" data-action="delete-comment" data-id="${c.id}">Delete</button>` : `<button class="link" data-action="reply" data-name="${esc(member(c.memberId).name || '')}">Reply</button>`}</small>
-      </div></div>`;
-    }).join('')}</div>
-    </div>
-    <div class="composer"><div>
-      <div class="quick">${QUICK.map((x) => `<button type="button" data-action="quick" data-text="${x}" ${v.busy ? 'disabled' : ''}>${x}</button>`).join('')}</div>
-      <form class="comment-form" data-log="${l.id}">
-        <input class="field" id="comment-text" name="text" placeholder="${label}" aria-label="${label}" maxlength="280" autocomplete="off" enterkeyhint="send" value="${esc(v.draft || '')}">
-        <button class="btn-small" type="submit" ${v.busy ? 'disabled' : ''}>Send</button>
-      </form>
-    </div></div>`;
+      <div class="notes">
+        ${list.map((c) => `<div class="note-c ${c.root ? 'reply' : ''}">${avatar(c.memberId, 'xs')}<div>
+          <p><b>${esc(memberName(c.memberId))}</b> ${commentText(c.text)}</p>
+          <small>${timeAgo(c.ts)}${c.memberId === S.meId ? `<button class="link" data-action="delete-comment" data-id="${c.id}">Delete</button>` : `<button class="link" data-action="reply" data-name="${esc((member(c.memberId).name || '').split(/\s/)[0])}">Reply</button>`}</small>
+        </div></div>`).join('')}
+        <form class="comment-form" data-log="${l.id}">
+          ${avatar(S.meId, 'xs')}
+          <input id="comment-text" name="text" placeholder="${label}" aria-label="${label}" maxlength="280" autocomplete="off" enterkeyhint="send" value="${esc(v.draft || '')}">
+          <button type="submit" ${v.busy ? 'disabled' : ''}>Post</button>
+        </form>
+      </div>
+    </article>`;
 }
 function captureComment() {
   const el = $('#comment-text');
@@ -808,9 +813,11 @@ async function sendComment(text, typed) {
   captureComment();
   // Clear what was sent, but keep anything typed since.
   if (ok && typed) { if (v.draft.trim() === text) v.draft = ''; $('#comment-text').value = v.draft; }
+  const before = $('#comment-text')?.getBoundingClientRect().top;
   renderMain();
-  if (typed) $('#comment-text')?.focus({ preventScroll: true });
-  if (ok) window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
+  const box = $('#comment-text');
+  if (box && before != null) window.scrollBy(0, box.getBoundingClientRect().top - before);
+  if (typed) box?.focus({ preventScroll: true });
 }
 
 // Months older than the synced 70 days are fetched when someone looks at them.
@@ -1538,7 +1545,8 @@ const actions = {
     if (!S.logs.some((l) => l.id === id)) return;
     ui.sheet = null;
     openView({ kind: 'post', id });
-    if (focus) $('#comment-text')?.focus({ preventScroll: true });
+    const box = focus && $('#comment-text');
+    if (box) { box.scrollIntoView({ block: 'center' }); box.focus({ preventScroll: true }); }
   },
   'open-money': (el) => openView({ kind: 'money', habitId: el.dataset.id, month: 0 }),
   'money-month': (el) => {
@@ -1553,9 +1561,9 @@ const actions = {
     const input = $('#comment-text');
     if (!input) return;
     input.value = `@${el.dataset.name} ${input.value.replace(/^@\S+\s*/, '')}`;
-    input.focus();
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(input.value.length, input.value.length);
   },
-  quick: (el) => sendComment(el.dataset.text, false),
   'delete-comment': async (el) => {
     if (!confirm('Delete this comment?')) return;
     const id = el.dataset.id;
