@@ -1,5 +1,5 @@
 // Service worker: makes the app work offline and installable.
-const VERSION = 'lockin-v14';
+const VERSION = 'lockin-v15';
 const SHELL = [
   './',
   './index.html',
@@ -90,13 +90,18 @@ self.addEventListener('push', (e) => {
   try { d = e.data?.json() || {}; } catch { /* show the default */ }
   e.waitUntil(self.registration.showNotification(d.title || 'Lock-In', {
     body: d.body || '', tag: d.tag, icon: './icons/stamp-ice-192.png', badge: './icons/stamp-ice-192.png',
+    // The tag looks like "post/ID#123": where a tap should go, then the notification's own number.
+    data: { open: (String(d.tag || '').match(/^([\w/-]+)#\d+$/) || [])[1] || '' },
   }));
 });
 
 self.addEventListener('notificationclick', (e) => {
   e.notification.close();
   e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((all) => {
+    const to = e.notification.data?.open;
     const open = all.find((c) => c.url.startsWith(self.registration.scope));
-    return open ? open.focus() : self.clients.openWindow('./');
+    if (!open) return self.clients.openWindow(to ? './#open=' + to : './');
+    if (to) open.postMessage({ open: to });
+    return open.focus();
   }));
 });

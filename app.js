@@ -41,6 +41,7 @@ const ICON = {
   left: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>',
   right: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>',
   camera: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>',
+  x: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>',
   check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>',
   heart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>',
   chat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></svg>',
@@ -161,8 +162,10 @@ async function remoteLoad() {
   for (const c of comments) (commentsBy.get(c.log_id) || commentsBy.set(c.log_id, []).get(c.log_id)).push({ id: c.id, memberId: c.user_id, text: c.text, ts: Date.parse(c.created_at) });
   st.logs = logs.map((l) => ({
     id: l.id, groupId: l.group_id, habitId: l.habit_id, memberId: l.user_id, ts: Date.parse(l.ts),
-    note: l.note, amount: l.amount, photo: l.photo, props: propsBy.get(l.id) || [], comments: commentsBy.get(l.id) || [],
+    note: l.note, amount: l.amount, photo: l.photo, photos: l.photos || [], props: propsBy.get(l.id) || [], comments: commentsBy.get(l.id) || [],
   }));
+  // Several photos per post need a database update; until it has run, posts take one.
+  st.canPhotos = logs.length ? 'photos' in logs[0] : !(await sb.from('logs').select('photos').limit(1)).error;
   if (!st.groups.some((g) => g.id === st.activeGroupId)) st.activeGroupId = st.groups[0].id;
   return st;
 }
@@ -220,7 +223,8 @@ const PUSH_OK = 'serviceWorker' in navigator && 'PushManager' in window && 'Noti
 const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const INSTALLED = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
 const timeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-let push = null; // { key, posts, props, comments, remindAt, on }, or null until the notifications update has run
+let push = null; // what push_status returns, plus `on`; null until the notifications update has run
+const pushPlus = () => !!push && 'recapAt' in push; // recap, quiet hours and groups arrived in a later update
 
 const deviceSub = async () => (PUSH_OK ? (await navigator.serviceWorker.getRegistration())?.pushManager.getSubscription() : null);
 async function saveSub(sub) {
@@ -229,7 +233,8 @@ async function saveSub(sub) {
 }
 async function savePushPrefs(p) {
   const tz = timeZone();
-  must(await sb.rpc('push_save_prefs', { p_posts: p.posts, p_props: p.props, p_comments: p.comments, p_remind_at: p.remindAt || '', p_tz: tz }));
+  if ('recapAt' in p) must(await sb.rpc('push_save', { p: { posts: p.posts, props: p.props, comments: p.comments, remindAt: p.remindAt || '', recapAt: p.recapAt || '', quietFrom: p.quietFrom || '', quietTo: p.quietTo || '', muted: p.muted || [], tz } }));
+  else must(await sb.rpc('push_save_prefs', { p_posts: p.posts, p_props: p.props, p_comments: p.comments, p_remind_at: p.remindAt || '', p_tz: tz }));
   lsSet('pushTz', tz);
 }
 async function loadPush() {
@@ -257,16 +262,24 @@ async function stopPush() {
 
 function sheetPush() {
   const help = (t) => `<p class="note-box">${t}</p>`;
-  const tog = (k, label, on) => `<button type="button" class="toggle ${on ? 'on' : ''}" data-action="push-toggle" data-k="${k}" aria-pressed="${on}"><span>${label}</span><span class="check">${ICON.check}</span></button>`;
+  const tog = (k, label, on, id = '') => `<button type="button" class="toggle ${on ? 'on' : ''}" data-action="push-toggle" data-k="${k}" data-id="${id}" aria-pressed="${on}"><span>${label}</span><span class="check">${ICON.check}</span></button>`;
+  const time = (k, label) => `<div class="push-time"><label for="push-${k}">${label}</label><input class="field" id="push-${k}" data-push="${k}" type="time" value="${esc(push[k])}" required></div>`;
   let body;
   if (!PUSH_OK) body = help(IOS && !INSTALLED() ? 'On iPhone, add Lock-In to your home screen first: in Safari, tap Share, then Add to Home Screen. Open it from there and come back here.' : 'This browser can’t show notifications. On iPhone you need iOS 16.4 or later.');
   else if (Notification.permission === 'denied') body = help('Notifications are blocked for Lock-In. Turn them on in your phone’s Settings, under Notifications, then come back.');
   else if (!push.key) body = help('Notifications are still being set up. Close this and try again in a minute.');
   else if (!push.on) body = `${help('Hear when friends lock in, and get a nudge when you haven’t. You choose which.')}<button class="btn-primary push-start" data-action="push-on" ${ui.sheet.busy ? 'disabled' : ''}>${ui.sheet.busy ? 'Turning on' : 'Turn on notifications'}</button>`;
   else body = `
-    ${tog('posts', 'Friends’ posts', push.posts)}${tog('props', 'Props on your posts', push.props)}${tog('comments', 'Comments on your posts', push.comments)}
+    ${tog('posts', 'Friends’ posts', push.posts)}${tog('props', 'Props on your posts', push.props)}${tog('comments', pushPlus() ? 'Comments and replies' : 'Comments on your posts', push.comments)}
+    ${pushPlus() ? help('Friends’ posts are gathered for 10 minutes and sent as one. Everything about you comes right away.') : ''}
     ${tog('remind', 'Daily reminder', !!push.remindAt)}
-    ${push.remindAt ? `<div class="push-time"><label for="push-time">Remind me at</label><input class="field" id="push-time" type="time" value="${esc(push.remindAt)}" required></div>${help('Only if you haven’t locked in a good habit that day.')}` : ''}
+    ${push.remindAt ? time('remindAt', 'Remind me at') + help('Only if you haven’t locked in a good habit that day.') : ''}
+    ${pushPlus() ? `${tog('recap', 'Yesterday’s stats', !!push.recapAt)}
+    ${push.recapAt ? time('recapAt', 'Send them at') : ''}
+    ${tog('quiet', 'Quiet hours', !!push.quietFrom)}
+    ${push.quietFrom ? time('quietFrom', 'From') + time('quietTo', 'Until') + help('Anything sent in between waits until quiet hours end. Your reminder and stats still come at the times you chose.') : ''}
+    <div class="label push-groups">Groups</div>
+    ${S.groups.map((g) => tog('group', esc(g.name), !push.muted.includes(g.id), g.id)).join('')}` : ''}
     <button class="btn-secondary btn-danger" data-action="push-off">Turn off on this device</button>`;
   return `<div class="sheet"><div class="sheet-inner">${sheetHead('Notifications', 'Done')}${body}</div></div>`;
 }
@@ -287,8 +300,11 @@ async function photoUrl(id, bucket = 'photos') {
   photoUrls.set(id, url);
   return url;
 }
-async function dropPhotoIfUnused(photoId) {
-  if (photoId && !S.logs.some((l) => l.photo === photoId)) await DB.del('photos', photoId).catch(() => {});
+const MAX_PHOTOS = 6;
+const photosOf = (l) => (l.photos?.length ? l.photos : l.photo ? [l.photo] : []);
+const canPhotos = () => !SYNC || !!S.canPhotos;
+async function dropPhotos(ids) {
+  for (const id of ids) if (!S.logs.some((l) => photosOf(l).includes(id))) await DB.del('photos', id).catch(() => {});
 }
 
 // ---------------------------------------------------------------- habit templates & seed data (local mode)
@@ -413,11 +429,34 @@ function weekScore(g, from = startOfWeek(Date.now())) {
   return { wins, slips: wk.length - wins };
 }
 
+// ---------------------------------------------------------------- money
+// A habit tracked as an amount in a currency adds up. The daily recap (SQL money_of) reads amounts the same way.
+const SIGN = { eur: '€', euros: '€', gbp: '£', pounds: '£', usd: '$', cad: '$', aud: '$', dollars: '$', dollar: '$', bucks: '$' };
+const signOf = (h) => (h?.track === 'amount' ? (h.unit || '').match(/[$€£¥₩₹]/)?.[0] || SIGN[(h.unit || '').trim().toLowerCase()] || '' : '');
+function moneyOf(amount) {
+  let x = (String(amount).match(/\d[\d.,]*/)?.[0] || '').replace(/[.,]+$/, '');
+  if (/,\d{1,2}$/.test(x) && !x.includes('.')) x = x.replace(/,(\d{1,2})$/, '.$1');
+  return parseFloat(x.replace(/,/g, '')) || 0;
+}
+function fmtMoney(n, sign) {
+  const v = Math.round(n * 100) / 100;
+  return sign + v.toLocaleString(undefined, Number.isInteger(v) ? {} : { minimumFractionDigits: 2 });
+}
+const startOfMonth = (t, o = 0) => { const d = new Date(t); return new Date(d.getFullYear(), d.getMonth() + o, 1).getTime(); };
+const monthName = (t) => new Date(t).toLocaleDateString(undefined, { month: 'long', ...(new Date(t).getFullYear() === new Date().getFullYear() ? {} : { year: 'numeric' }) });
+const sumMoney = (logs) => logs.reduce((n, l) => n + moneyOf(l.amount), 0);
+// Everyone who logged it, best first: the least for a bad habit, the most for a good one.
+function moneyRows(h, logs) {
+  return G().memberIds.map((id) => { const mine = logs.filter((l) => l.memberId === id); return { id, n: sumMoney(mine), posts: mine.length }; })
+    .filter((r) => r.posts).sort((a, b) => (h.type === 'good' ? b.n - a.n : a.n - b.n) || memberName(a.id).localeCompare(memberName(b.id)));
+}
+const ordinal = (n) => n + (n % 100 > 10 && n % 100 < 14 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] || 'th');
+
 // ---------------------------------------------------------------- UI state
 const ui = {
-  tab: 'today', filter: 'all', openComments: new Set(), weekOffset: 0, lbIndex: 0, sheet: null,
+  tab: 'today', view: null, filter: 'all', weekOffset: 0, lbIndex: 0, sheet: null,
   auth: { step: 'email', email: '', error: '', busy: false }, setup: { error: '', busy: false }, loadError: false,
-  pendingJoin: null,
+  pendingJoin: null, pendingOpen: null,
   log: null, // the card on the press: what's being logged
   monthOffset: 0, dayFilter: null, // calendar: month shown, day the feed is filtered to
 };
@@ -434,7 +473,7 @@ function toast(msg) {
 function switchGroup(id) {
   if (!groupById(id)) return;
   S.activeGroupId = id;
-  ui.filter = 'all'; ui.lbIndex = 0; ui.openComments.clear();
+  ui.filter = 'all'; ui.lbIndex = 0; ui.view = null;
   ui.monthOffset = 0; ui.dayFilter = null;
   save();
 }
@@ -445,17 +484,23 @@ function render() { renderMain(); renderSheet(); }
 function renderMain() {
   const app = $('#app');
   captureLogFields();
+  captureComment();
+  const strips = {};
+  app.querySelectorAll('.strip').forEach((s) => { if (s.scrollLeft) strips[s.dataset.id] = s.scrollLeft; });
   // Don't swap the button out from under a finger, or the card out of a moving press.
-  if (S && ui.tab === 'today' && $('#today')?.dataset.g === S.activeGroupId && (hold || ui.log?.busy)) { ui.stale = true; return; }
+  if (S && ui.tab === 'today' && !ui.view && $('#today')?.dataset.g === S.activeGroupId && (hold || ui.log?.busy)) { ui.stale = true; return; }
   ui.stale = false;
   if (SYNC && !sb) { app.innerHTML = renderSplash(ui.loadError ? 'Can’t reach Lock-In. Check your connection.' : ''); return; }
   if (SYNC && !session) { app.innerHTML = renderSignIn(); return; }
   if (!S) { app.innerHTML = SYNC ? renderSplash(ui.loadError ? 'Couldn’t load your groups.' : '') : renderOnboarding(); return; }
   if (SYNC && !member(S.meId).name) { app.innerHTML = renderNameStep(); return; }
   if (!S.groups.length) { app.innerHTML = renderFirstGroup(); return; }
-  const body = { today: renderToday, feed: renderFeed, stats: renderStats, group: renderGroup }[ui.tab]();
-  app.innerHTML = body + renderNav();
+  const view = ui.view && { post: renderPostPage, money: renderMoney, recap: renderRecap }[ui.view.kind]();
+  if (!view) ui.view = null;
+  const body = view || { today: renderToday, feed: renderFeed, stats: renderStats, group: renderGroup }[ui.tab]();
+  app.innerHTML = body + (ui.view?.kind === 'post' ? '' : renderNav());
   hydratePhotos(app);
+  app.querySelectorAll('.strip').forEach((s) => { if (strips[s.dataset.id]) s.scrollLeft = strips[s.dataset.id]; });
   mountPress();
 }
 
@@ -562,7 +607,7 @@ function topBar() {
 // ---------------------------------------------------------------- today: the seal press
 function newLog() {
   const g = G(), first = g.habits.find((h) => h.type === 'good') || g.habits[0];
-  return { gid: g.id, habitId: first?.id, note: '', amount: '', photoBlob: null, photoUrl: null, also: [], busy: false, sealed: null };
+  return { gid: g.id, habitId: first?.id, note: '', amount: '', photos: [], also: [], busy: false, sealed: null };
 }
 function currentLog() {
   if (ui.log?.gid !== G().id || (!ui.log.sealed && !habitIn(G().id, ui.log.habitId))) ui.log = newLog();
@@ -587,10 +632,12 @@ function renderToday() {
   const g = G(), sh = currentLog();
   const h = habitIn(g.id, sh.habitId);
   const chips = (type) => g.habits.filter((x) => x.type === type)
-    .map((x) => `<button class="chip ${sh.habitId === x.id ? 'on' : ''}" data-action="pick-habit" data-id="${x.id}" aria-pressed="${sh.habitId === x.id}"><i class="${inkOf(x).k}"></i>${esc(x.name)}</button>`).join('');
-  const ph = !h ? '' : h.track === 'amount' ? (h.unit === '$' ? '$18' : `3 ${h.unit || ''}`.trim())
+    .map((x) => `<button class="chip ${tone(x)} ${sh.habitId === x.id ? 'on' : ''}" data-action="pick-habit" data-id="${x.id}" aria-pressed="${sh.habitId === x.id}"><i class="${inkOf(x).k}"></i>${esc(x.name)}</button>`).join('');
+  const ph = !h ? '' : h.track === 'amount' ? (signOf(h) ? `${signOf(h)}18` : `3 ${h.unit || ''}`.trim())
     : h.track === 'time' ? `20 ${h.unit || 'min'}` : h.unit ? `4 ${h.unit}` : '45 min';
   const targets = sh.habitId ? crossPostTargets(sh.habitId) : [];
+  const sign = signOf(h), spent = sign ? sumMoney(S.logs.filter((l) => l.habitId === h.id && l.memberId === S.meId && l.ts >= startOfMonth(Date.now()))) : 0;
+  const room = (canPhotos() ? MAX_PHOTOS : 1) - sh.photos.length;
   const last = S.logs.filter((l) => l.groupId === g.id && l.memberId === S.meId && H(l)).sort((a, b) => b.ts - a.ts)[0];
   const form = sh.sealed ? `<div class="sealed" role="status"><h1 class="big">${sh.sealed.type === 'good' ? 'Locked in.' : 'Owned it.'}</h1>
       <p>${esc(sh.sealed.name)}${sh.sealed.streak > 1 ? `, ${sh.sealed.streak} days in a row` : sh.sealed.type === 'good' ? ', sealed for today' : '. Tomorrow’s a new day.'}</p>
@@ -598,15 +645,16 @@ function renderToday() {
       <button class="link" data-action="see-feed">See it in the feed</button></div>`
     : !g.habits.length ? '<div class="empty"><b>No habits yet</b>Add one in the Group tab first.</div>'
     : `<div class="chips wrap">${chips('good')}${chips('bad')}</div>
+      ${sign ? `<p class="so-far">${h.type === 'bad' ? `You’ve spent <b>${fmtMoney(spent, sign)}</b> on this in` : `<b>${fmtMoney(spent, sign)}</b> so far in`} ${monthName(Date.now())}</p>` : ''}
       <label class="sr" for="log-note">What happened?</label>
       <textarea class="field line" id="log-note" maxlength="500" rows="1" placeholder="What happened?">${esc(sh.note || '')}</textarea>
       <div class="slip-row">
         <label class="sr" for="log-amount">Amount (optional)</label>
-        <input class="field line" id="log-amount" maxlength="40" autocomplete="off" placeholder="${esc(ph)}" value="${esc(sh.amount || '')}">
-        <label class="slip-photo" for="photo-input">${sh.photoUrl ? `<img src="${sh.photoUrl}" alt="Selected photo">` : `${ICON.camera}<span>${h && h.askPhoto ? 'Add photo' : 'Photo'}</span>`}</label>
-        <input id="photo-input" type="file" accept="image/*" class="sr">
+        <input class="field line" id="log-amount" maxlength="40" autocomplete="off" ${sign ? 'inputmode="decimal"' : ''} placeholder="${esc(ph)}" value="${esc(sh.amount || '')}">
+        ${sh.photos.length ? '' : `<label class="slip-photo" for="photo-input">${ICON.camera}<span>${h && h.askPhoto ? 'Add photos' : 'Photos'}</span></label>`}
+        <input id="photo-input" type="file" accept="image/*" ${room > 1 ? 'multiple' : ''} class="sr">
       </div>
-      ${sh.photoUrl ? '<button class="link drop-photo" data-action="remove-photo" type="button">Remove photo</button>' : ''}
+      ${sh.photos.length ? `<div class="thumbs">${sh.photos.map((p, i) => `<div><img src="${p.url}" alt="Photo ${i + 1}"><button type="button" data-action="remove-photo" data-i="${i}" aria-label="Remove photo ${i + 1}"><span>${ICON.x}</span></button></div>`).join('')}${room > 0 ? `<label for="photo-input" class="add">${ICON.plus}<span class="sr">Add another photo</span></label>` : ''}</div>` : ''}
       ${targets.length ? `<div class="label also">Also post to</div>
         ${targets.map(({ g: tg }) => `<button type="button" class="toggle ${sh.also.includes(tg.id) ? 'on' : ''}" data-action="toggle-also" data-id="${tg.id}" aria-pressed="${sh.also.includes(tg.id)}"><span>${esc(tg.name)}</span><span class="check">${ICON.check}</span></button>`).join('')}` : ''}
       <button class="btn-primary hold ${inkOf(h).k}" data-hold aria-label="${h ? `Post ${esc(h.name)}` : 'Pick a habit first'}" ${h ? '' : 'disabled'}><i aria-hidden="true"></i><span>Hold to ${h?.type === 'bad' ? 'own it' : 'lock in'}</span></button>`;
@@ -616,7 +664,7 @@ function renderToday() {
       ${form}
     </div>
     ${renderCalendar()}
-    ${last ? `<h2 class="latest">Latest seal</h2><article class="paper">${paperBody(last)}</article>` : ''}`;
+    ${last ? `<h2 class="latest">Latest seal</h2><article class="paper ${tone(H(last))}" data-action="open-post" data-id="${last.id}" tabindex="0" role="button" aria-label="Open your latest post">${paperBody(last)}</article>` : ''}`;
 }
 
 function renderFeed() {
@@ -624,13 +672,13 @@ function renderFeed() {
   const posts = groupLogs(g)
     .filter((l) => (ui.filter === 'all' || l.habitId === ui.filter) && (ui.dayFilter == null || startOfDay(l.ts) === ui.dayFilter))
     .sort((a, b) => b.ts - a.ts).slice(0, 80);
-  const chip = (id, label) => `<button class="chip ${ui.filter === id ? 'on' : ''}" data-action="filter" data-id="${id}" aria-pressed="${ui.filter === id}">${esc(label)}</button>`;
+  const chip = (id, label, cls = '') => `<button class="chip ${cls} ${ui.filter === id ? 'on' : ''}" data-action="filter" data-id="${id}" aria-pressed="${ui.filter === id}">${esc(label)}</button>`;
   return `
     ${topBar()}
     <h1 class="big">Feed</h1>
     ${installPrompt ? `<div class="notice"><div><b>Install Lock-In</b>Add it to your home screen.</div><button class="btn-small" data-action="install">Install</button></div>` : ''}
     ${g.memberIds.length === 1 ? `<div class="notice"><div><b>It’s just you so far</b>Invite code ${esc(g.code)}</div><button class="btn-small" data-action="share">Invite</button></div>` : ''}
-    <div class="chips">${chip('all', 'All')}${g.habits.map((h) => chip(h.id, h.name)).join('')}</div>
+    <div class="chips">${chip('all', 'All')}${g.habits.map((h) => chip(h.id, h.name, tone(h))).join('')}</div>
     ${ui.dayFilter != null ? `<div class="day-filter"><b>${fmtLongDate(ui.dayFilter)}</b><button class="link" data-action="clear-day">Show all days</button></div>` : ''}
     <div class="feed">${posts.length ? posts.map(renderPost).join('') : `<div class="empty">${ui.dayFilter != null || ui.filter !== 'all' ? '<b>Nothing here</b>No posts match.' : `<b>Start the feed</b>Seal your first card on Today and it shows up here.`}</div>`}</div>
   `;
@@ -643,13 +691,23 @@ function avatar(id, size = '') {
   return `<div class="avatar ${size} t-${tone}">${esc(initials(m.name || '?'))}${m.avatar ? `<img data-avatar="${esc(m.avatar)}" ${url ? `src="${url}"` : ''} alt="">` : ''}</div>`;
 }
 
+// Bad habits are only an outline; good ones are solid.
+const tone = (h) => (h?.type === 'bad' ? 'isbad' : 'isgood');
+function photoStrip(l) {
+  const ids = photosOf(l), many = ids.length > 1;
+  if (!ids.length) return '';
+  const one = (id, i) => `<div class="photo"><img data-photo="${esc(id)}" ${photoUrls.has(id) ? `src="${photoUrls.get(id)}"` : ''} alt="Photo${many ? ` ${i + 1}` : ''} for ${esc(H(l).name)}">${many ? `<span class="count">${i + 1} of ${ids.length}</span>` : ''}</div>`;
+  return many ? `<div class="strip" data-id="${l.id}" tabindex="0" role="group" aria-label="${ids.length} photos">${ids.map(one).join('')}</div>` : one(ids[0], 0);
+}
 // The printed side of a card: what, when, and the seal, tilted the same way every time.
 function paperBody(l) {
   const h = H(l);
   const streak = h.type === 'good' ? goodStreak(l.groupId, l.memberId, h.id, l.ts) : 0;
-  const meta = [l.amount ? esc(l.amount) : '', streak > 1 ? `${streak}-day streak` : ''].filter(Boolean).join(', ');
+  const sign = signOf(h), month = startOfMonth(Date.now());
+  const soFar = sign && moneyOf(l.amount) && l.ts >= month ? sumMoney(S.logs.filter((x) => x.habitId === h.id && x.memberId === l.memberId && x.ts >= month && x.ts <= l.ts)) : 0;
+  const meta = [l.amount ? esc(l.amount) : '', soFar ? `${fmtMoney(soFar, sign)} this month` : '', streak > 1 ? `${streak}-day streak` : ''].filter(Boolean).join(', ');
   const tilt = [...String(l.id)].reduce((n, c) => n + c.charCodeAt(0), 0) % 31 - 15;
-  return `${l.photo ? `<div class="photo"><img data-photo="${esc(l.photo)}" alt="Photo for ${esc(h.name)}"></div>` : ''}
+  return `${photoStrip(l)}
     <div class="print"><div>
       <dl><div><dt>Habit</dt><dd>${esc(h.name)}</dd></div><div><dt>Date</dt><dd>${esc(new Date(l.ts).toLocaleDateString(undefined, { day: '2-digit', month: 'short' }))}</dd></div></dl>
       ${l.note ? `<p class="note">${esc(l.note)}</p>` : ''}
@@ -658,29 +716,172 @@ function paperBody(l) {
 }
 
 function renderPost(l) {
-  const propped = l.props.includes(S.meId);
-  const mine = l.memberId === S.meId;
-  const open = ui.openComments.has(l.id);
-  const nc = l.comments.length;
-  return `<article class="paper post">
+  const nc = l.comments.length, last = l.comments.at(-1);
+  return `<article class="paper post ${tone(H(l))}" data-action="open-post" data-id="${l.id}">
     <div class="post-head">
       ${avatar(l.memberId, 'sm')}<b>${esc(memberName(l.memberId))}</b>
       <time>${timeAgo(l.ts)}</time>
     </div>
     ${paperBody(l)}
     <div class="post-actions">
-      <button class="act ${propped ? 'on' : ''}" data-action="prop" data-id="${l.id}" ${mine ? 'disabled' : ''} aria-label="Props, ${l.props.length}" aria-pressed="${propped}">${ICON.heart}<span>${l.props.length || ''}</span></button>
-      <button class="act" data-action="toggle-comments" data-id="${l.id}" aria-label="Comments, ${nc}" aria-expanded="${open}">${ICON.chat}<span>${nc || ''}</span></button>
-      ${mine ? `<button class="act ghost" data-action="delete-log" data-id="${l.id}">Delete</button>` : ''}
+      ${propButton(l)}
+      <button class="act" data-action="open-post" data-id="${l.id}" data-focus="1">${ICON.chat}<span>${nc ? plural(nc, 'comment') : 'Comment'}</span></button>
     </div>
-    ${open ? `<div class="comments">
-      ${l.comments.map((c) => `<div class="comment"><b>${esc(memberName(c.memberId))}</b> ${esc(c.text)}</div>`).join('')}
-      <form class="comment-form" data-log="${l.id}">
-        <input class="field" name="text" placeholder="Add a comment" aria-label="Add a comment" maxlength="280" autocomplete="off">
-        <button class="btn-small" type="submit">Post</button>
-      </form>
-    </div>` : ''}
+    ${last ? `<p class="last-comment"><b>${esc(memberName(last.memberId))}</b> ${commentText(last.text)}</p>` : ''}
   </article>`;
+}
+
+function propButton(l) {
+  const on = l.props.includes(S.meId);
+  return `<button class="act ${on ? 'on' : ''}" data-action="prop" data-id="${l.id}" ${l.memberId === S.meId ? 'disabled' : ''} aria-label="Props, ${l.props.length}" aria-pressed="${on}">${ICON.heart}<span>${l.props.length || ''}</span></button>`;
+}
+// A name at the start of a comment stands out when it belongs to someone here.
+function commentText(text) {
+  const hit = S.members.filter((m) => m.name && text.toLowerCase().startsWith('@' + m.name.toLowerCase()) && !/[\p{L}\p{N}]/u.test(text[m.name.length + 1] || ''))
+    .sort((a, b) => b.name.length - a.name.length)[0];
+  return hit ? `<i class="at">${esc(text.slice(0, hit.name.length + 1))}</i>${esc(text.slice(hit.name.length + 1))}` : esc(text);
+}
+
+// ---------------------------------------------------------------- pages that open on top of a tab
+const QUICK = ['Respect', 'Proud of you', 'Love this', 'We go again'];
+const backBar = (right = '') => `<header class="top"><button class="back" data-action="back">${ICON.left}Back</button>${right}</header>`;
+function openView(view) {
+  ui.view = { ...view, prev: ui.view, y: window.scrollY };
+  if (ui.log?.sealed) ui.log = null;
+  history.pushState({ view: true }, '');
+  render(); window.scrollTo(0, 0);
+}
+function leaveView() {
+  const v = ui.view;
+  if (!v) return;
+  ui.view = v.prev || null;
+  render(); window.scrollTo(0, v.y || 0);
+}
+
+function renderPostPage() {
+  const v = ui.view, l = S.logs.find((x) => x.id === v.id), h = l && H(l);
+  if (!h) return '';
+  const mine = l.memberId === S.meId;
+  const label = mine ? 'Add a comment' : `Comment to ${esc(memberName(l.memberId))}`;
+  return `${backBar(mine ? `<button class="link" data-action="delete-log" data-id="${l.id}">Delete post</button>` : '')}
+    <div id="post" data-id="${l.id}">
+    <article class="paper post ${tone(h)}">
+      <div class="post-head">${avatar(l.memberId, 'sm')}<b>${esc(memberName(l.memberId))}</b><time>${timeAgo(l.ts)}</time></div>
+      ${paperBody(l)}
+      <div class="post-actions">${propButton(l)}<span class="props">${l.props.length ? esc(l.props.map(memberName).join(', ')) : mine ? 'No props yet' : 'Give props'}</span></div>
+    </article>
+    <h2 class="latest">${l.comments.length ? plural(l.comments.length, 'comment') : 'No comments yet'}</h2>
+    <div class="thread">${l.comments.map((c) => {
+      const me = c.memberId === S.meId;
+      return `<div class="msg ${me ? 'me' : ''}">${me ? '' : avatar(c.memberId, 'sm')}<div>
+        <p class="bub">${me ? '' : `<b>${esc(memberName(c.memberId))}</b>`}${commentText(c.text)}</p>
+        <small>${timeAgo(c.ts)}${me ? `<button class="link" data-action="delete-comment" data-id="${c.id}">Delete</button>` : `<button class="link" data-action="reply" data-name="${esc(member(c.memberId).name || '')}">Reply</button>`}</small>
+      </div></div>`;
+    }).join('')}</div>
+    </div>
+    <div class="composer"><div>
+      <div class="quick">${QUICK.map((x) => `<button type="button" data-action="quick" data-text="${x}" ${v.busy ? 'disabled' : ''}>${x}</button>`).join('')}</div>
+      <form class="comment-form" data-log="${l.id}">
+        <input class="field" id="comment-text" name="text" placeholder="${label}" aria-label="${label}" maxlength="280" autocomplete="off" enterkeyhint="send" value="${esc(v.draft || '')}">
+        <button class="btn-small" type="submit" ${v.busy ? 'disabled' : ''}>Send</button>
+      </form>
+    </div></div>`;
+}
+function captureComment() {
+  const el = $('#comment-text');
+  if (el && ui.view?.kind === 'post' && el.form.dataset.log === ui.view.id) ui.view.draft = el.value;
+}
+async function sendComment(text, typed) {
+  const v = ui.view;
+  text = text.trim().slice(0, 280);
+  if (!text || v?.kind !== 'post' || v.busy) return;
+  const find = () => S?.logs.find((x) => x.id === v.id);
+  const l = find(), c = { id: uid(), memberId: S.meId, text, ts: Date.now() };
+  if (!l) return;
+  v.busy = true;
+  const ok = await remote(async () => must(await sb.from('comments').insert({ id: c.id, log_id: l.id, group_id: l.groupId, user_id: S.meId, text })));
+  v.busy = false;
+  const now = find(); // a live refresh may have replaced everything
+  if (ok && now && !now.comments.some((x) => x.id === c.id)) now.comments.push(c);
+  if (ok) await save();
+  if (ui.view !== v) { render(); return; }
+  captureComment();
+  // Clear what was sent, but keep anything typed since.
+  if (ok && typed) { if (v.draft.trim() === text) v.draft = ''; $('#comment-text').value = v.draft; }
+  renderMain();
+  if (typed) $('#comment-text')?.focus({ preventScroll: true });
+  if (ok) window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
+}
+
+// Months older than the synced 70 days are fetched when someone looks at them.
+const moneyCache = new Map();
+async function loadMoney(h, from, to) {
+  const key = h.id + from;
+  moneyCache.set(key, 'loading');
+  try {
+    const rows = await fetchAll(() => sb.from('logs').select('id,user_id,ts,note,amount').eq('habit_id', h.id).gte('ts', new Date(from).toISOString()).lt('ts', new Date(to).toISOString()).order('ts', { ascending: false }).order('id'));
+    moneyCache.set(key, rows.map((l) => ({ id: l.id, memberId: l.user_id, ts: Date.parse(l.ts), note: l.note, amount: l.amount })));
+  } catch (e) { console.warn(e); moneyCache.set(key, 'failed'); }
+  if (ui.view?.kind === 'money') renderMain();
+}
+function renderMoney() {
+  const v = ui.view, h = habitIn(G().id, v.habitId), sign = signOf(h);
+  if (!sign) return '';
+  const from = startOfMonth(Date.now(), v.month), to = startOfMonth(Date.now(), v.month + 1);
+  let logs = S.logs.filter((l) => l.habitId === h.id && l.ts >= from && l.ts < to).sort((a, b) => b.ts - a.ts), state = '';
+  if (SYNC && v.month < -1) {
+    const got = moneyCache.get(h.id + from);
+    if (Array.isArray(got)) logs = got;
+    else { logs = []; state = got === 'failed' ? 'Couldn’t load this month. Check your connection.' : 'Loading'; if (!got) loadMoney(h, from, to); }
+  }
+  const mine = logs.filter((l) => l.memberId === S.meId), rows = moneyRows(h, logs), max = Math.max(1, ...rows.map((r) => r.n));
+  const prev = startOfMonth(Date.now(), -1);
+  const before = v.month === 0 ? sumMoney(S.logs.filter((l) => l.habitId === h.id && l.memberId === S.meId && l.ts >= prev && l.ts < from)) : 0;
+  return `${backBar(`<div class="month-nav"><button data-action="money-month" data-d="-1" aria-label="Previous month" ${v.month <= -24 ? 'disabled' : ''}>${ICON.left}</button><span>${monthName(from)}</span><button data-action="money-month" data-d="1" aria-label="Next month" ${v.month >= 0 ? 'disabled' : ''}>${ICON.right}</button></div>`)}
+    <h1 class="big">${esc(h.name)}</h1>
+    ${state ? `<p class="sub">${state}</p>` : `<div class="money-total ${inkOf(h).k}">${fmtMoney(sumMoney(mine), sign)}</div>
+    <p class="sub">Your total${v.month === 0 ? ' so far this month' : ''}${before ? `. ${monthName(prev)} came to ${fmtMoney(before, sign)}` : ''}.</p>
+    <div class="block"><h3>Leaderboard</h3>${rows.length ? `<div class="sub">${h.type === 'good' ? 'Highest first' : 'Least spent first'}</div>
+      ${rows.map((r) => `<div class="lb money ${r.id === S.meId ? 'me' : ''}"><span class="nm">${esc(memberName(r.id))}</span><div class="bar ${inkOf(h).k}">${r.n ? `<i style="width:${(r.n / max) * 100}%"></i>` : ''}</div><span class="val">${fmtMoney(r.n, sign)}</span></div>`).join('')}`
+      : '<div class="sub">Nobody logged this in that month.</div>'}</div>
+    ${mine.length ? `<div class="block"><h3>What added up</h3>${mine.map((l) => {
+      const row = `<span>${esc(fmtDate(l.ts))}${l.note ? `, ${esc(l.note)}` : ''}</span><span>${moneyOf(l.amount) ? fmtMoney(moneyOf(l.amount), sign) : 'No amount'}</span>`;
+      return S.logs.some((x) => x.id === l.id) ? `<button class="list-btn sum" data-action="open-post" data-id="${l.id}">${row}</button>` : `<div class="list-btn sum static">${row}</div>`;
+    }).join('')}</div>` : ''}`}`;
+}
+
+function renderRecap() {
+  const g = G(), from = ui.view.day, to = addDays(from, 1);
+  const logs = logsIn(from, to), mine = logs.filter((l) => l.memberId === S.meId);
+  const wins = mine.filter((l) => H(l).type === 'good').length, slips = mine.length - wins;
+  const rows = g.memberIds.map((id) => ({ id, n: logs.filter((l) => l.memberId === id && H(l).type === 'good').length }))
+    .sort((a, b) => b.n - a.n || memberName(a.id).localeCompare(memberName(b.id)));
+  const max = Math.max(1, ...rows.map((r) => r.n));
+  const money = g.habits.map((h) => ({ h, sign: signOf(h), n: sumMoney(mine.filter((l) => l.habitId === h.id)) })).filter((x) => x.sign && x.n);
+  return `${backBar(`<span class="sub">${esc(fmtLongDate(from))}</span>`)}
+    <h1 class="big">${from === addDays(startOfDay(Date.now()), -1) ? 'Yesterday' : 'That day'}</h1>
+    <p class="sub recap-group">${esc(g.name)}</p>
+    <div class="totals"><div class="k0"><b>${wins}</b><span>${wins === 1 ? 'win' : 'wins'}</span></div><div class="kb"><b>${slips}</b><span>${slips === 1 ? 'slip' : 'slips'}</span></div></div>
+    <div class="block"><h3>Wins</h3>${rows.map((r) => `<div class="lb ${r.id === S.meId ? 'me' : ''}"><span class="nm">${esc(memberName(r.id))}</span><div class="bar k0">${r.n ? `<i style="width:${(r.n / max) * 100}%"></i>` : ''}</div><span class="val">${r.n}</span></div>`).join('')}</div>
+    ${money.length ? `<div class="block"><h3>Money</h3>${money.map((x) => `<button class="list-btn" data-action="open-money" data-id="${x.h.id}"><span>${esc(x.h.name)}</span><span>${fmtMoney(x.n, x.sign)}</span></button>`).join('')}</div>` : ''}
+    <button class="btn-secondary" data-action="day" data-t="${from}">See that day in the feed</button>`;
+}
+
+// Where a tapped notification leads: post/ID, feed/GROUP, recap/GROUP/DATE or today.
+function openTarget(path) {
+  const [kind, id, date] = String(path).split('/');
+  const l = kind === 'post' && S.logs.find((x) => x.id === id);
+  const gid = l ? l.groupId : id;
+  if (ui.log?.busy || !S.groups.length) return;
+  ui.sheet = null; ui.view = null;
+  if (kind !== 'today' && groupById(gid) && gid !== S.activeGroupId) switchGroup(gid);
+  ui.tab = kind === 'today' ? 'today' : kind === 'recap' ? 'stats' : 'feed';
+  ui.filter = 'all'; ui.dayFilter = null;
+  if (ui.log?.sealed) ui.log = null;
+  render(); window.scrollTo(0, 0);
+  if (l) openView({ kind: 'post', id });
+  else if (kind === 'post') toast('That post isn’t there anymore');
+  else if (kind === 'recap' && groupById(gid) && /^\d{4}-\d\d-\d\d$/.test(date)) { const [y, m, d] = date.split('-').map(Number); openView({ kind: 'recap', day: new Date(y, m - 1, d).getTime() }); }
 }
 
 function renderStats() {
@@ -707,7 +908,7 @@ function renderStats() {
       if (dayKey(d) === todayKey) cls.push('today');
       return `<div class="${cls.join(' ')}" title="${esc(h.name)} · ${fmtDate(d)}">${hit ? rosette(h) : ''}</div>`;
     }).join('');
-    return `<div class="name">${esc(h.name)}</div>${cells}`;
+    return `<div class="name ${tone(h)}">${esc(h.name)}</div>${cells}`;
   }).join('');
 
   const streaks = g.habits.map((h) => {
@@ -744,6 +945,8 @@ function renderStats() {
       <div class="k0"><b>${wins}</b><span>${wins === 1 ? 'win' : 'wins'}</span><small>${sign(dw)} vs last week</small></div>
       <div class="kb"><b>${slips}</b><span>${slips === 1 ? 'slip' : 'slips'}</span><small>${sign(ds)} vs last week</small></div>
     </div>
+    <button class="list-btn recap-link" data-action="open-recap"><span>Yesterday’s stats</span>${ICON.right}</button>
+    ${renderMoneyCards()}
     <div class="block">
       <div class="hgrid"><h3>Habits</h3>${'MTWTFSS'.split('').map((d) => `<div class="dow">${d}</div>`).join('')}${grid}</div>
     </div>
@@ -752,6 +955,18 @@ function renderStats() {
       : '<div class="sub">Log a habit two days in a row to start a streak.</div>'}</div>` : ''}
     ${lb}
   `;
+}
+
+function renderMoneyCards() {
+  const g = G(), from = startOfMonth(Date.now()), list = g.habits.filter(signOf);
+  if (!list.length) return '';
+  return `<div class="block"><div class="card-head"><h3>Money so far</h3><span class="sub">${monthName(from)}</span></div>
+    ${list.map((h) => {
+      const rows = moneyRows(h, logsIn(from, Infinity, (l) => l.habitId === h.id)), me = rows.find((r) => r.id === S.meId);
+      const place = me && 1 + rows.filter((r) => (h.type === 'good' ? r.n > me.n : r.n < me.n)).length;
+      return `<button class="paper money-card ${tone(h)}" data-action="open-money" data-id="${h.id}"><span class="row"><b>${esc(h.name)}</b><span>${me && rows.length > 1 ? `${ordinal(place)} of ${rows.length}` : ''}${ICON.right}</span></span>
+        <strong class="${inkOf(h).k}">${fmtMoney(me?.n || 0, signOf(h))}</strong><span class="sub">${me ? `${plural(me.posts, 'post')} this month` : 'Nothing yet this month'}</span></button>`;
+    }).join('')}</div>`;
 }
 
 function habitSubtitle(h) {
@@ -775,7 +990,7 @@ function renderGroup() {
       : `<div class="member">${avatar(id, 'lg')}${esc(memberName(id))}</div>`).join('')}
       <button class="member" data-action="share"><div class="avatar lg add">${ICON.plus}</div>Invite</button></div>
     <div class="section-title"><h2>Habits we track</h2><button class="link" data-action="new-habit">New habit</button></div>
-    ${g.habits.map((h) => `<button class="habit-row" data-action="edit-habit" data-id="${h.id}">
+    ${g.habits.map((h) => `<button class="habit-row ${tone(h)}" data-action="edit-habit" data-id="${h.id}">
       ${rosette(h, 'bullet')}
       <span class="info"><b>${esc(h.name)}</b><small>${esc(habitSubtitle(h))}</small></span>
     </button>`).join('') || '<div class="empty">Add the first habit for this group.</div>'}
@@ -877,7 +1092,7 @@ function sheetHabit(sh) {
     <div class="label">Track it as</div>
     <div class="seg">${seg('checkin', 'Check-in')}${seg('amount', 'Amount')}${seg('time', 'Time')}</div>
     ${d.track !== 'checkin' ? `<label class="label" for="h-unit">Unit</label>
-      <input class="field" id="h-unit" data-k="unit" maxlength="12" placeholder="${d.track === 'amount' ? '$, meals, km' : 'min or hours'}" value="${esc(d.unit)}">` : ''}
+      <input class="field" id="h-unit" data-k="unit" maxlength="12" placeholder="${d.track === 'amount' ? '$, meals, km' : 'min or hours'}" value="${esc(d.unit)}">${d.track === 'amount' ? '<p class="hint">Use $ (or € or £) and Lock-In adds it up each month.</p>' : ''}` : ''}
     <div class="label">Posts</div>
     ${tog('askPhoto', 'Ask for a photo')}
     ${tog('leaderboard', 'Show on leaderboard')}
@@ -934,9 +1149,11 @@ function activityItems(g = G()) {
   for (const l of groupLogs(g)) {
     const h = H(l);
     if (l.memberId === S.meId) {
-      l.comments.filter((c) => c.memberId !== S.meId).forEach((c) => items.push({ ts: c.ts, who: c.memberId, text: `commented on your ${h.name} post: “${c.text}”` }));
+      l.comments.filter((c) => c.memberId !== S.meId).forEach((c) => items.push({ id: l.id, ts: c.ts, who: c.memberId, text: `commented on your ${h.name} post: “${c.text}”` }));
     } else {
-      items.push({ ts: l.ts, who: l.memberId, text: h.type === 'good' ? `logged ${h.name}` : `slipped: ${h.name}` });
+      const first = l.comments.find((c) => c.memberId === S.meId);
+      if (first) l.comments.filter((c) => c.memberId !== S.meId && c.ts > first.ts).forEach((c) => items.push({ id: l.id, ts: c.ts, who: c.memberId, text: `replied on ${l.memberId === c.memberId ? 'their' : `${memberName(l.memberId)}’s`} ${h.name} post: “${c.text}”` }));
+      items.push({ id: l.id, ts: l.ts, who: l.memberId, text: h.type === 'good' ? `logged ${h.name}` : `slipped: ${h.name}` });
     }
   }
   return items.filter((i) => i.ts <= Date.now() + 60e3).sort((a, b) => b.ts - a.ts).slice(0, 40);
@@ -947,16 +1164,23 @@ function sheetActivity() {
   return `<div class="sheet"><div class="sheet-inner">
     ${sheetHead('Activity', 'Close')}
     <div class="sub" style="margin:-8px 0 8px">${esc(G().name)}</div>
-    ${items.length ? items.map((a) => `<div class="activity">${avatar(a.who)}
-      <div><p><b>${esc(memberName(a.who))}</b> ${esc(a.text)}</p><small>${timeAgo(a.ts)}</small></div></div>`).join('')
+    ${items.length ? items.map((a) => `<button class="activity" data-action="open-post" data-id="${a.id}">${avatar(a.who)}
+      <span><span class="p"><b>${esc(memberName(a.who))}</b> ${esc(a.text)}</span><small>${timeAgo(a.ts)}</small></span></button>`).join('')
       : '<div class="empty"><b>All quiet</b>Activity from your group shows up here.</div>'}
   </div></div>`;
 }
 
+// Photos load as they come near the screen.
+let seen = null;
+async function fillPhoto(img) {
+  const url = await photoUrl(img.dataset.photo);
+  if (url) img.src = url; else img.closest('.photo')?.classList.add('missing');
+}
 async function hydratePhotos(root) {
-  for (const img of root.querySelectorAll('img[data-photo]')) {
-    const url = await photoUrl(img.dataset.photo);
-    if (url) img.src = url; else img.closest('.photo')?.remove();
+  seen?.disconnect();
+  for (const img of root.querySelectorAll('img[data-photo]:not([src])')) {
+    if (window.IntersectionObserver) (seen ||= new IntersectionObserver((es) => es.forEach((e) => { if (e.isIntersecting) { seen.unobserve(e.target); fillPhoto(e.target); } }), { rootMargin: '500px' })).observe(img);
+    else fillPhoto(img);
   }
   for (const img of root.querySelectorAll('img[data-avatar]:not([src])')) {
     const url = await photoUrl(img.dataset.avatar, 'avatars');
@@ -1152,7 +1376,7 @@ function captureDraft() {
 
 const actions = {
   tab: (el) => {
-    ui.tab = el.dataset.tab; ui.dayFilter = null;
+    ui.tab = el.dataset.tab; ui.view = null; ui.dayFilter = null;
     if (ui.log?.sealed) ui.log = null;
     window.scrollTo(0, 0); render();
   },
@@ -1160,7 +1384,7 @@ const actions = {
   week: (el) => { ui.weekOffset = Math.min(0, ui.weekOffset + Number(el.dataset.d)); render(); },
   'lb-next': () => { ui.lbIndex++; render(); },
   month: (el) => { ui.monthOffset = Number(el.dataset.o); ui.dayFilter = null; render(); },
-  day: (el) => { ui.dayFilter = Number(el.dataset.t); ui.filter = 'all'; ui.tab = 'feed'; if (ui.log?.sealed) ui.log = null; window.scrollTo(0, 0); render(); },
+  day: (el) => { ui.dayFilter = Number(el.dataset.t); ui.filter = 'all'; ui.tab = 'feed'; ui.view = null; if (ui.log?.sealed) ui.log = null; window.scrollTo(0, 0); render(); },
   'next-card': () => {
     if (window.Press?.busy) return;
     ui.log = newLog();
@@ -1218,10 +1442,10 @@ const actions = {
     if (!SYNC && S.groups.length < 2) return;
     if (!confirm(SYNC ? `Leave ${g.name}? You can rejoin later with the invite code.` : `Leave ${g.name}? Its habits and posts will be removed from this device.`)) return;
     if (!(await remote(async () => must(await sb.from('group_members').delete().eq('group_id', g.id).eq('user_id', S.meId))))) return;
-    const photos = S.logs.filter((l) => l.groupId === g.id && l.photo).map((l) => l.photo);
+    const photos = S.logs.filter((l) => l.groupId === g.id).flatMap(photosOf);
     S.logs = S.logs.filter((l) => l.groupId !== g.id);
     S.groups = S.groups.filter((x) => x.id !== g.id);
-    for (const p of photos) await dropPhotoIfUnused(p);
+    await dropPhotos(photos);
     if (S.groups.length) switchGroup(S.groups[0].id);
     await save(); ui.tab = 'today'; render(); toast(`Left ${g.name}`);
   },
@@ -1242,10 +1466,11 @@ const actions = {
     a.includes(id) ? a.splice(a.indexOf(id), 1) : a.push(id);
     renderMain();
   },
-  'remove-photo': () => {
+  'remove-photo': (el) => {
     if (ui.log.busy) return;
-    if (ui.log.photoUrl) URL.revokeObjectURL(ui.log.photoUrl);
-    ui.log.photoBlob = null; ui.log.photoUrl = null; renderMain();
+    const [p] = ui.log.photos.splice(Number(el.dataset.i), 1);
+    if (p) URL.revokeObjectURL(p.url);
+    renderMain();
   },
   'post-log': async () => {
     captureLogFields();
@@ -1256,25 +1481,28 @@ const actions = {
     const down = window.Press?.pull();
     const ts = Date.now();
     const targets = [{ g: G(), h: habitIn(G().id, sh.habitId) }, ...crossPostTargets(sh.habitId).filter((t) => sh.also.includes(t.g.id))];
+    const blobs = sh.photos.map((p) => p.blob);
+    const localIds = [];
+    if (!SYNC) for (const b of blobs) { const pid = uid(); try { await DB.set('photos', pid, b); localIds.push(pid); } catch { toast('A photo couldn’t be saved'); } }
     const newLogs = targets.map(({ g, h }) => {
       const id = uid();
       // Sync: photos are stored per group so only that group's members can open them.
-      const photo = sh.photoBlob ? (SYNC ? `${g.id}/${id}.jpg` : null) : null;
-      return { id, groupId: g.id, habitId: h.id, memberId: S.meId, ts, note: sh.note.trim(), amount: sh.amount.trim(), photo, props: [], comments: [] };
+      const photos = SYNC ? blobs.map((b, i) => `${g.id}/${id}${i ? `-${i + 1}` : ''}.jpg`) : localIds;
+      const sign = signOf(h), amount = sh.amount.trim();
+      return { id, groupId: g.id, habitId: h.id, memberId: S.meId, ts, note: sh.note.trim(), amount: sign && /^[\d.,]+$/.test(amount) && moneyOf(amount) ? sign + amount : amount, photo: photos[0] || null, photos, props: [], comments: [] };
     });
-    if (sh.photoBlob && !SYNC) {
-      const pid = uid();
-      try { await DB.set('photos', pid, sh.photoBlob); newLogs.forEach((l) => { l.photo = pid; }); } catch { toast('Photo couldn’t be saved'); }
-    }
+    const uploaded = [];
     const ok = await remote(async () => {
       for (const l of newLogs) {
-        if (l.photo) {
-          must(await sb.storage.from('photos').upload(l.photo, sh.photoBlob, { contentType: 'image/jpeg', upsert: false }));
-          DB.set('photos', l.photo, sh.photoBlob).catch(() => {});
+        for (const [i, id] of l.photos.entries()) {
+          must(await sb.storage.from('photos').upload(id, blobs[i], { contentType: 'image/jpeg', upsert: false }));
+          uploaded.push(id);
         }
       }
-      must(await sb.from('logs').insert(newLogs.map((l) => ({ id: l.id, group_id: l.groupId, habit_id: l.habitId, user_id: S.meId, ts: new Date(l.ts).toISOString(), note: l.note, amount: l.amount, photo: l.photo }))));
+      must(await sb.from('logs').insert(newLogs.map((l) => ({ id: l.id, group_id: l.groupId, habit_id: l.habitId, user_id: S.meId, ts: new Date(l.ts).toISOString(), note: l.note, amount: l.amount, photo: l.photo, ...(blobs.length > 1 ? { photos: l.photos } : {}) }))));
+      newLogs.forEach((l) => l.photos.forEach((id, i) => DB.set('photos', id, blobs[i]).catch(() => {})));
     });
+    if (!ok && uploaded.length) Promise.resolve(sb.storage.from('photos').remove(uploaded)).catch(() => {});
     if (!ok) { await down; await window.Press?.release(); sh.busy = false; render(); return; }
     // A live refresh may already have brought these in.
     S.logs.push(...newLogs.filter((l) => !S.logs.some((x) => x.id === l.id)));
@@ -1284,7 +1512,8 @@ const actions = {
     navigator.vibrate?.(35);
     if (ui.tab === 'today') window.scrollTo({ top: 0, behavior: 'smooth' });
     await window.Press?.seal();
-    if (sh.photoUrl) URL.revokeObjectURL(sh.photoUrl);
+    sh.photos.forEach((p) => URL.revokeObjectURL(p.url));
+    sh.photos = [];
     sh.busy = false;
     sh.sealed = { name: h.name, type: h.type, k: inkOf(h).k, streak: h.type === 'good' ? goodStreak(g.id, S.meId, h.id) : 0 };
     if (ui.tab !== 'today' && ui.log === sh) ui.log = null;
@@ -1304,21 +1533,48 @@ const actions = {
     had ? l.props.splice(l.props.indexOf(S.meId), 1) : l.props.push(S.meId);
     await save(); render();
   },
-  'toggle-comments': (el) => {
-    const id = el.dataset.id;
-    ui.openComments.has(id) ? ui.openComments.delete(id) : ui.openComments.add(id);
+  'open-post': (el) => {
+    const { id, focus } = el.dataset;
+    if (!S.logs.some((l) => l.id === id)) return;
+    ui.sheet = null;
+    openView({ kind: 'post', id });
+    if (focus) $('#comment-text')?.focus({ preventScroll: true });
+  },
+  'open-money': (el) => openView({ kind: 'money', habitId: el.dataset.id, month: 0 }),
+  'money-month': (el) => {
+    ui.view.month = Math.min(0, ui.view.month + Number(el.dataset.d));
+    const key = ui.view.habitId + startOfMonth(Date.now(), ui.view.month);
+    if (moneyCache.get(key) === 'failed') moneyCache.delete(key);
     render();
-    if (ui.openComments.has(id)) $(`form[data-log="${id}"] input`)?.focus();
+  },
+  'open-recap': () => openView({ kind: 'recap', day: addDays(startOfDay(Date.now()), -1) }),
+  back: () => (history.state?.view ? history.back() : leaveView()),
+  reply: (el) => {
+    const input = $('#comment-text');
+    if (!input) return;
+    input.value = `@${el.dataset.name} ${input.value.replace(/^@\S+\s*/, '')}`;
+    input.focus();
+  },
+  quick: (el) => sendComment(el.dataset.text, false),
+  'delete-comment': async (el) => {
+    if (!confirm('Delete this comment?')) return;
+    const id = el.dataset.id;
+    if (!(await remote(async () => must(await sb.from('comments').delete().eq('id', id))))) return;
+    S.logs.forEach((l) => { l.comments = l.comments.filter((c) => c.id !== id); });
+    await save(); renderMain();
   },
   'delete-log': async (el) => {
     if (!confirm('Delete this post?')) return;
     const l = S.logs.find((x) => x.id === el.dataset.id);
     if (!l) return;
     if (!(await remote(async () => must(await sb.from('logs').delete().eq('id', l.id))))) return;
-    if (SYNC && l.photo) sb.storage.from('photos').remove([l.photo]).catch(() => {});
+    const photos = photosOf(l);
+    if (SYNC && photos.length) sb.storage.from('photos').remove(photos).catch(() => {});
     S.logs = S.logs.filter((x) => x.id !== l.id);
-    await dropPhotoIfUnused(l.photo);
-    await save(); render(); toast('Post deleted');
+    await dropPhotos(photos);
+    await save();
+    if (ui.view?.kind === 'post') actions.back(); else render();
+    toast('Post deleted');
   },
 
   'open-activity': async () => { G().lastSeen = Date.now(); await save(); openSheet({ kind: 'activity' }); renderMain(); },
@@ -1362,7 +1618,7 @@ const actions = {
     if (!removed) { toast('Friends have posted to this habit, so only the group’s creator can delete it'); return; }
     g.habits = g.habits.filter((h) => h.id !== id);
     S.logs = S.logs.filter((l) => !(l.groupId === g.id && l.habitId === id));
-    for (const l of gone) await dropPhotoIfUnused(l.photo);
+    await dropPhotos(gone.flatMap(photosOf));
     if (ui.filter === id) ui.filter = 'all';
     await save(); closeSheet(); render(); toast('Habit deleted');
   },
@@ -1402,7 +1658,12 @@ const actions = {
   'push-off': async () => { await stopPush(); render(); toast('Notifications are off'); },
   'push-toggle': (el) => {
     const k = el.dataset.k;
-    changePush(k === 'remind' ? { remindAt: push.remindAt ? null : '20:00' } : { [k]: !push[k] });
+    const id = el.dataset.id;
+    changePush(k === 'remind' ? { remindAt: push.remindAt ? null : '20:00' }
+      : k === 'recap' ? { recapAt: push.recapAt ? null : '09:00' }
+      : k === 'quiet' ? (push.quietFrom ? { quietFrom: null, quietTo: null } : { quietFrom: '22:00', quietTo: '08:00' })
+      : k === 'group' ? { muted: push.muted.includes(id) ? push.muted.filter((x) => x !== id) : [...push.muted, id] }
+      : { [k]: !push[k] });
   },
   'edit-pfp': () => openSheet({ kind: 'pfp', blob: null, url: null, pattern: false, busy: false }),
   'pfp-pattern': async () => setPfpDraft(await drawRosette(), true),
@@ -1446,7 +1707,7 @@ const actions = {
   },
   export: async () => {
     const photos = {};
-    for (const id of [...S.logs.map((l) => l.photo), ...S.members.map((m) => m.avatar)]) {
+    for (const id of [...S.logs.flatMap(photosOf), ...S.members.map((m) => m.avatar)]) {
       if (!id || photos[id]) continue;
       const blob = await DB.get('photos', id);
       if (blob) photos[id] = await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(blob); });
@@ -1541,47 +1802,58 @@ document.addEventListener('submit', async (e) => {
   const f = e.target;
   if (forms[f.id]) return forms[f.id](f);
   if (f.matches('.comment-form')) {
-    const text = f.text.value.trim();
-    if (!text) return;
-    const l = S.logs.find((x) => x.id === f.dataset.log);
-    const c = { id: uid(), memberId: S.meId, text, ts: Date.now() };
-    if (!(await remote(async () => must(await sb.from('comments').insert({ id: c.id, log_id: l.id, group_id: l.groupId, user_id: S.meId, text }))))) return;
-    l.comments.push(c);
-    await save(); render();
-    $(`form[data-log="${l.id}"] input`)?.focus();
+    sendComment(f.text.value, true);
   }
 });
 
 document.addEventListener('change', async (e) => {
-  if (e.target.id === 'push-time') { if (e.target.value) changePush({ remindAt: e.target.value.slice(0, 5) }); return; }
+  if (e.target.dataset.push) {
+    const k = e.target.dataset.push, v = e.target.value.slice(0, 5);
+    if (!v) return;
+    if (k.startsWith('quiet') && v === push[k === 'quietFrom' ? 'quietTo' : 'quietFrom']) { toast('Quiet hours need two different times'); renderSheet(); return; }
+    changePush({ [k]: v });
+    return;
+  }
   if (e.target.id === 'pfp-input' && e.target.files[0]) {
     try { setPfpDraft(await squareImage(e.target.files[0])); } catch { toast('Couldn’t read that image'); }
     return;
   }
   if (e.target.id !== 'photo-input') return;
-  const file = e.target.files[0], sh = ui.log;
-  if (!file || !sh) return;
-  try {
-    const blob = await compressImage(file);
-    if (ui.log !== sh || sh.busy) return;
-    if (sh.photoUrl) URL.revokeObjectURL(sh.photoUrl);
-    sh.photoBlob = blob;
-    sh.photoUrl = URL.createObjectURL(blob);
-    renderMain();
-  } catch { toast('Couldn’t read that image'); }
+  const files = [...e.target.files], sh = ui.log;
+  e.target.value = '';
+  if (!files.length || !sh || sh.busy) return;
+  const room = (canPhotos() ? MAX_PHOTOS : 1) - sh.photos.length;
+  if (files.length > room) toast(`Up to ${plural(canPhotos() ? MAX_PHOTOS : 1, 'photo')} per post`);
+  for (const file of files.slice(0, room)) {
+    try {
+      const blob = await compressImage(file);
+      if (ui.log !== sh || sh.busy || sh.sealed || sh.photos.length >= MAX_PHOTOS) return;
+      sh.photos.push({ blob, url: URL.createObjectURL(blob) });
+      renderMain();
+    } catch { toast('Couldn’t read that image'); }
+  }
 });
 
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && ui.sheet) actions['close-sheet']();
+  if (e.key === 'Escape') { if (ui.sheet) actions['close-sheet'](); else if (ui.view) actions.back(); }
+  if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('article[data-action]')) { e.preventDefault(); e.target.click(); }
   if (e.key === 'Enter' && ui.sheet?.kind === 'join' && e.target.id === 'j-code') actions['join-submit']();
 });
 
+window.addEventListener('popstate', leaveView);
+// A tapped notification, when the app is already open.
+navigator.serviceWorker?.addEventListener('message', async (e) => {
+  if (!e.data?.open) return;
+  if (!S || (SYNC && !session)) { ui.pendingOpen = e.data.open; return; }
+  await refresh();
+  openTarget(e.data.open);
+});
 window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installPrompt = e; if (S) renderMain(); });
 window.addEventListener('appinstalled', () => { installPrompt = null; toast('Installed'); if (S) renderMain(); });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && SYNC && session) scheduleRefresh(); });
 window.addEventListener('online', () => { if (SYNC && session) scheduleRefresh(); });
 
-setInterval(() => { if (S && !ui.sheet && ui.tab === 'feed' && !document.activeElement?.closest('form')) renderMain(); }, 60e3);
+setInterval(() => { if (S && !ui.sheet && !ui.view && ui.tab === 'feed' && !document.activeElement?.closest('form')) renderMain(); }, 60e3);
 
 // ---------------------------------------------------------------- boot
 async function onSignedIn(s) {
@@ -1594,6 +1866,7 @@ async function onSignedIn(s) {
     render();
   }
   await refresh();
+  if (ui.pendingOpen && S?.groups.length) { const to = ui.pendingOpen; ui.pendingOpen = null; openTarget(to); }
   if (!push) loadPush();
 }
 
@@ -1602,11 +1875,13 @@ async function onSignedOut() {
   if (realtime) { sb.removeChannel(realtime); realtime = null; }
   await DB.del('kv', STATE_KEY).catch(() => {});
   await DB.clear('photos').catch(() => {});
-  photoUrls.clear(); ui.tab = 'today'; ui.log = null; ui.sheet = null;
+  photoUrls.clear(); moneyCache.clear(); ui.tab = 'today'; ui.view = null; ui.log = null; ui.sheet = null;
   render();
 }
 
 async function boot() {
+  const to = location.hash.match(/^#open=([\w/-]+)$/)?.[1];
+  if (to) { ui.pendingOpen = to; history.replaceState(null, '', location.pathname + location.search); }
   // Invite links look like …/?join=LOCK-7Q2MX4KP
   const join = new URLSearchParams(location.search).get('join');
   if (join) { ui.pendingJoin = join.toUpperCase(); lsSet('pendingJoin', ui.pendingJoin); history.replaceState(null, '', location.pathname); }
